@@ -1191,10 +1191,11 @@ impl LinkStage<'_> {
                 // TODO: we could record if a module could potential reference a cjs symbol
                 // so that we could skip this step.
                 if cursor < member_expr_ref.prop_and_span_list.len() {
-                  let maybe_namespace = depended_refs
-                    .last()
-                    .copied()
-                    .unwrap_or(self.symbols.canonical_ref_for(member_expr_ref.object_ref));
+                  // An import bound to an ESM declaration reads that declaration, so look at the
+                  // canonical symbol.
+                  let maybe_namespace = self.symbols.canonical_ref_for(
+                    depended_refs.last().copied().unwrap_or(member_expr_ref.object_ref),
+                  );
                   let maybe_namespace_symbol = self.symbols.get(maybe_namespace);
                   let continue_resolve =
                     if let Some(ref ns) = maybe_namespace_symbol.namespace_alias {

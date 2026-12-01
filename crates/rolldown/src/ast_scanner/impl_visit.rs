@@ -1071,16 +1071,13 @@ impl<'me, 'ast: 'me> AstScanner<'me, 'ast> {
       );
       return ImportAttributes::default();
     };
-    let Some((keyword, with)) = options.properties.iter().find_map(|property| {
-      let ast::ObjectPropertyKind::ObjectProperty(property) = property else { return None };
-      let name = property.key.static_name().filter(|_| !property.computed)?;
-      (name == "with" || name == "assert").then_some((name, property))
+    let Some(with) = last_import_option(options, "with").or_else(|| {
+      let assert = last_import_option(options, "assert")?;
+      self.warn_deprecated_import_assertion(assert.key.span());
+      Some(assert)
     }) else {
       return ImportAttributes::default();
     };
-    if keyword == "assert" {
-      self.warn_deprecated_import_assertion(with.key.span());
-    }
     let Expression::ObjectExpression(with) = &with.value else {
       self.warn_invalid_import_attribute(
         InvalidImportAttributeKind::DynamicImportOptions,
@@ -1140,13 +1137,24 @@ impl<'me, 'ast: 'me> AstScanner<'me, 'ast> {
   }
 }
 
-/// The span of a legacy `assert` key in the options of `import()`.
+/// The last property with key `name` in the options of `import()`.
+fn last_import_option<'a>(
+  options: &'a ast::ObjectExpression<'a>,
+  name: &str,
+) -> Option<&'a ast::ObjectProperty<'a>> {
+  options.properties.iter().rev().find_map(|property| {
+    let ast::ObjectPropertyKind::ObjectProperty(property) = property else { return None };
+    (!property.computed && property.key.is_specific_static_name(name)).then_some(&**property)
+  })
+}
+
+/// The span of a legacy `assert` key in the options of `import()`, unless `with` is also present.
 fn assert_key_span(options: &Expression) -> Option<Span> {
   let Expression::ObjectExpression(options) = options else { return None };
-  options.properties.iter().find_map(|property| {
-    let ast::ObjectPropertyKind::ObjectProperty(property) = property else { return None };
-    (!property.computed && property.key.static_name()? == "assert").then(|| property.key.span())
-  })
+  if last_import_option(options, "with").is_some() {
+    return None;
+  }
+  last_import_option(options, "assert").map(|property| property.key.span())
 }
 
 fn is_function_or_class(kind: AstKind) -> bool {

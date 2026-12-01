@@ -919,20 +919,15 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
               && !is_external
               && !user_defined_entry_ids.contains(&idx)
             {
+              let site = raw_rec
+                .dynamic_import_expr_info
+                .as_ref()
+                .map(|info| (module_idx, info.stmt_info_idx, info.node_id, rec_idx));
               match dynamic_import_entry_ids.entry(idx) {
-                Entry::Vacant(vac) => match raw_rec.dynamic_import_expr_info.as_ref() {
-                  Some(info) => {
-                    vac.insert(vec![(module_idx, info.stmt_info_idx, info.node_id, rec_idx)]);
-                  }
-                  None => {
-                    vac.insert(vec![]);
-                  }
-                },
-                Entry::Occupied(mut occ) => {
-                  if let Some(info) = raw_rec.dynamic_import_expr_info.as_ref() {
-                    occ.get_mut().push((module_idx, info.stmt_info_idx, info.node_id, rec_idx));
-                  }
+                Entry::Vacant(vac) => {
+                  vac.insert(site.into_iter().collect::<Vec<_>>());
                 }
+                Entry::Occupied(mut occ) => occ.get_mut().extend(site),
               }
             }
             import_records.push(raw_rec.into_resolved(Some(idx)));

@@ -3888,24 +3888,25 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
                     self,
                   )
                 };
-                let mut body_expr = if crate::utils::native_records::runtime_module_semantics_enabled(
-                  self.ctx.options,
-                ) {
-                  Expression::new_call_expression(
-                    SPAN,
-                    self.finalized_expr_for_runtime_symbol("__importNamespace"),
-                    None,
-                    [ast::Argument::from(member(name)), ast::Argument::from(member(ns_name))],
-                    false,
-                    self,
-                  )
-                } else {
-                  arrow.r#async = true;
-                  let init_call =
-                    Expression::new_call_expression(SPAN, member(name), None, [], false, self);
-                  let await_init = ast::Expression::new_await_expression(SPAN, init_call, self);
-                  Expression::new_seq_in_parens(await_init, member(ns_name), self)
-                };
+                let mut body_expr =
+                  if crate::utils::native_records::runtime_module_semantics_enabled(
+                    self.ctx.options,
+                  ) {
+                    Expression::new_call_expression(
+                      SPAN,
+                      self.finalized_expr_for_runtime_symbol("__importNamespace"),
+                      None,
+                      [ast::Argument::from(member(name)), ast::Argument::from(member(ns_name))],
+                      false,
+                      self,
+                    )
+                  } else {
+                    arrow.r#async = true;
+                    let init_call =
+                      Expression::new_call_expression(SPAN, member(name), None, [], false, self);
+                    let await_init = ast::Expression::new_await_expression(SPAN, init_call, self);
+                    Expression::new_seq_in_parens(await_init, member(ns_name), self)
+                  };
                 if let Some(module) = record_read {
                   let assignment = Expression::new_assignment_expression(
                     SPAN,
@@ -4066,21 +4067,21 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
   /// unless the options already have one.
   fn rename_import_options_assert_key(&self, expr: &mut ast::ImportExpression<'ast>) {
     let Some(Expression::ObjectExpression(options)) = &mut expr.options else { return };
-    let static_key = |property: &ObjectPropertyKind<'ast>| match property {
+    let is_key = |property: &ObjectPropertyKind<'ast>, name| match property {
       ObjectPropertyKind::ObjectProperty(property) if !property.computed => {
-        property.key.static_name()
+        property.key.is_specific_static_name(name)
       }
-      _ => None,
+      _ => false,
     };
-    if options.properties.iter().any(|property| static_key(property).is_some_and(|k| k == "with")) {
+    if options.properties.iter().any(|property| is_key(property, "with")) {
       return;
     }
-    let assert = options
-      .properties
-      .iter_mut()
-      .find(|property| static_key(property).is_some_and(|key| key == "assert"));
-    if let Some(ObjectPropertyKind::ObjectProperty(property)) = assert {
-      property.key = ast::PropertyKey::new_static_identifier(SPAN, "with", self);
+    for property in &mut options.properties {
+      if is_key(property, "assert")
+        && let ObjectPropertyKind::ObjectProperty(property) = property
+      {
+        property.key = ast::PropertyKey::new_static_identifier(SPAN, "with", self);
+      }
     }
   }
 

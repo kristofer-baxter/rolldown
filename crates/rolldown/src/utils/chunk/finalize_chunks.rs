@@ -317,13 +317,15 @@ pub async fn finalize_assets(
             .into()
           }
         });
-        if early_prepared_sourcemaps
-          && let Some(map) = &mut instantiated_chunk.map
-        {
+        if early_prepared_sourcemaps && let Some(map) = &mut instantiated_chunk.map {
           let file_path = options.cwd.join(&options.out_dir).join(filename.as_str());
-          ecma_meta.file_dir =
-            file_path.parent().expect("chunk file name should have a parent").to_path_buf();
-          map.set_file(Path::new(filename.as_str()).file_name().unwrap().to_str().unwrap());
+          if let Some(file_dir) = file_path.parent() {
+            ecma_meta.file_dir = file_dir.to_path_buf();
+          }
+          // An empty filename has no basename; output validation rejects it later.
+          let filename_path = Path::new(filename.as_str());
+          map
+            .set_file(filename_path.file_name().map_or(filename.as_str(), |n| n.to_str().unwrap()));
           // A callback may have included the preliminary map path in a source path.
           if map.get_sources().any(|source| source.contains("!~{")) {
             let sources = map

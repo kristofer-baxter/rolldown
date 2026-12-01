@@ -55,14 +55,15 @@ pub async fn prepare_sourcemap(
   file_dir: &Path,
   filename: &str,
 ) -> BuildResult<()> {
-  let file_base_name = Path::new(filename).file_name().expect("should have file name");
-  map.set_file(file_base_name.to_string_lossy().as_ref());
+  let file_base_name =
+    Path::new(filename).file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+  map.set_file(file_base_name.as_ref());
 
   if options.sourcemap_exclude_sources {
     map.set_source_contents(vec![]);
   }
 
-  let map_filename = format!("{}.map", file_base_name.to_string_lossy());
+  let map_filename = format!("{file_base_name}.map");
   let map_path = file_dir.join(&map_filename);
 
   if let Some(source_map_ignore_list) = &options.sourcemap_ignore_list {
