@@ -18,7 +18,6 @@ use rolldown_common::{
   ModuleDefFormat, ModuleId, ModuleIdx, ModuleInfo, ModuleLoaderMsg, Output, PluginIdx,
   SharedFileEmitter, SharedModuleInfoDashMap, WatchPath,
 };
-use rolldown_devtools::trace_action_enabled;
 use rolldown_error::BuildDiagnostic;
 use rolldown_utils::dashmap::FxDashSet;
 use tokio::sync::broadcast;
@@ -199,16 +198,15 @@ impl Drop for EmittedOutputGuard {
   }
 }
 
-/// In devtools mode, the driver skips a call that the plugin's own hook filter rejects before it
-/// logs the call, so the hook log holds only calls that ran. The plugin returns `None` for that
-/// call anyway. See internal-docs/devtools/implementation.md.
+/// Skips a call that the plugin's own hook filter rejects before the driver logs or awaits it. The
+/// plugin returns `None` for that call anyway. See internal-docs/devtools/implementation.md.
 #[inline]
 fn skipped_by_hook_filter(
   plugin: &Pluginable,
   ctx: &PluginContext,
   args: HookFilterArgs<'_>,
 ) -> bool {
-  trace_action_enabled!() && !plugin.call_hook_filter_matches(ctx, args)
+  !plugin.call_hook_filter_matches(ctx, args)
 }
 
 pub struct PluginDriver {
@@ -233,8 +231,12 @@ pub struct PluginDriver {
 
 impl PluginDriver {
   pub fn clear(&self) {
-    self.watch_files.clear();
-    self.module_infos.clear();
+    if !self.watch_files.is_empty() {
+      self.watch_files.clear();
+    }
+    if !self.module_infos.is_empty() {
+      self.module_infos.clear();
+    }
     // Note: transform_dependencies is NOT cleared here - it's preserved across incremental builds
     // by BundleFactory which manages its lifecycle (reset on full builds only)
     self.context_load_completion_manager.clear();
@@ -600,7 +602,9 @@ impl ContextLoadCompletionManager {
   }
 
   pub fn clear(&self) {
-    self.notifiers.clear();
+    if !self.notifiers.is_empty() {
+      self.notifiers.clear();
+    }
   }
 }
 

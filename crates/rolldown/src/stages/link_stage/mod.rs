@@ -9,6 +9,7 @@ use rolldown_common::{
   IndexModules, ModuleId, ModuleIdx, ModuleTable, NormalModule, PreserveEntrySignatures,
   RetainedExportSymbols, RuntimeModuleBrief, StmtInfoIdx, SymbolRef, SymbolRefDb,
   UsedExternalSymbols, UsedSymbolRefsBuilder, dynamic_import_usage::DynamicImportExportsUsage,
+  is_lazy_proxy,
 };
 use rolldown_error::Diagnostics;
 #[cfg(target_family = "wasm")]
@@ -524,6 +525,7 @@ impl<'a> LinkStage<'a> {
     self.recompute_analyzed_side_effects();
     self.reference_needed_symbols();
     self.prune_constant_branches();
+    self.drop_fetched_lazy_routes();
     self.include_statements(&unreachable_import_expression_node_ids);
     self.compute_tla();
     self.assert_promoted_writers_excluded();
@@ -605,6 +607,32 @@ impl<'a> LinkStage<'a> {
         );
     }
     self.unreachable_modules = reachability.unreachable(&self.module_table.modules);
+  }
+
+  /// Drops the dynamic-entry edges that lazy compilation's proxy modules carry once a lazy
+  /// request has fetched their targets into the module table.
+  ///
+  /// In a full build after a lazy fetch, the proxy still sits between the dynamic importer and
+  /// the fetched target. The importer's `import()` rewrites to `requestLazy` at finalization, so
+  /// the full bundle never loads the target's chunk; the proxy's own dynamic import record is
+  /// the one that created the dynamic entry for the target. Leaving that edge in
+  /// `related_stmt_infos` makes `include_statements` walk the fetched subgraph and
+  /// `generate_stage` emit chunks for it on every full build.
+  fn drop_fetched_lazy_routes(&mut self) {
+    if !self.options.is_dev_mode_enabled() {
+      return;
+    }
+    let modules = &self.module_table.modules;
+    self.entries.retain(|_, entries| {
+      entries.retain_mut(|entry| {
+        if !entry.kind.is_dynamic_import() {
+          return true;
+        }
+        entry.related_stmt_infos.retain(|(importer, ..)| !is_lazy_proxy(modules[*importer].id()));
+        !entry.related_stmt_infos.is_empty()
+      });
+      !entries.is_empty()
+    });
   }
 
   /// A helper function used to debug symbol in link process

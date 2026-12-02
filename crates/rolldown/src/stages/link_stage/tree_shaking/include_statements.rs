@@ -6,7 +6,8 @@ use rolldown_common::{
   IndexModules, MemberExprRef, Module, ModuleIdx, ModuleNamespaceIncludedReason, ModuleType,
   NormalModule, NormalizedBundlerOptions, RUNTIME_MODULE_ID, RuntimeHelper, StmtEvalFlags,
   StmtInfo, StmtInfoIdx, StmtInfoMeta, StmtInfos, SymbolOrMemberExprRef, SymbolRef, SymbolRefDb,
-  UsedExternalSymbols, UsedSymbolRefsBuilder, WrapKind, side_effects::DeterminedSideEffects,
+  UsedExternalSymbols, UsedSymbolRefsBuilder, WrapKind, is_lazy_proxy,
+  side_effects::DeterminedSideEffects,
 };
 #[cfg(not(target_family = "wasm"))]
 use rolldown_utils::rayon::IndexedParallelIterator;
@@ -1149,6 +1150,8 @@ fn scan_import_records_for_cjs_bailout(
   module: &NormalModule,
   stmt_info: &StmtInfo,
 ) {
+  let importer_is_lazy_proxy =
+    ctx.options.is_dev_mode_enabled() && is_lazy_proxy(module.id.as_str());
   stmt_info
     .import_records
     .iter()
@@ -1164,6 +1167,12 @@ fn scan_import_records_for_cjs_bailout(
       if !matches!(m.exports_kind, ExportsKind::CommonJs)
         || import_record.kind == ImportKind::Import
       {
+        return;
+      }
+      // A lazy proxy's dynamic import of its fetched target is dropped as a dynamic entry by
+      // `drop_fetched_lazy_routes`; bailing out the target here would mark it included without a
+      // chunk to hold it.
+      if importer_is_lazy_proxy && import_record.kind == ImportKind::DynamicImport {
         return;
       }
       // Skip CJS bailout for dynamic imports that will be determined dead:
