@@ -84,6 +84,7 @@ impl Bundler {
     // HMR partial scans use the shared rayon pool without passing through
     // `BundleFactory::build_bundle`; wait for any deferred drops here too.
     crate::utils::defer_drop::drain();
+    self.hmr_merged_modules.clear();
 
     let Some(plugin_driver) = self.last_bundle_handle.as_ref().map(|ctx| &ctx.plugin_driver) else {
       return Err(anyhow::format_err!(
@@ -97,9 +98,11 @@ impl Bundler {
       plugin_driver: Arc::clone(plugin_driver),
       cache: &mut self.cache,
       lost_hmr_update: &mut self.lost_hmr_update,
+      merged_modules: &mut self.hmr_merged_modules,
+      resend_modules: &mut self.hmr_resend_modules,
       next_hmr_patch_id,
     });
-    hmr_stage
+    let result = hmr_stage
       .compute_hmr_update_for_file_changes(
         changed_file_paths,
         clients,
@@ -107,7 +110,32 @@ impl Bundler {
         last_build_errored,
         hot_update_hook_enabled,
       )
-      .await
+      .await;
+    if result.is_err() {
+      self.hmr_merged_modules.clear();
+    }
+    result
+  }
+
+  /// Call after a rebuild that read again the files of the last successful
+  /// `compute_hmr_update_for_file_changes`. A save that lands between the two reaches the graph
+  /// only through the rebuild, so no HMR patch carried it. The modules whose source the rebuild
+  /// changed go to `hmr_resend_modules`: the next HMR update that changes one of them ships it
+  /// even when its output equals the graph's. See internal-docs/dev-engine/implementation.md §10.
+  pub fn mark_hmr_merged_modules_read_again(&mut self) {
+    let merged = std::mem::take(&mut self.hmr_merged_modules);
+    let Some(snapshot) = self.cache.snapshot() else { return };
+    for (id, merged) in merged {
+      let read_again = self
+        .cache
+        .module_id_to_idx
+        .get(&id)
+        .and_then(|state| snapshot.module_table.modules[state.idx()].as_normal())
+        .is_some_and(|module| module.ecma_view.source != merged.source);
+      if read_again {
+        self.hmr_resend_modules.insert(id, merged.interop);
+      }
+    }
   }
 
   /// Compute the top-level-evaluated set of the current snapshot: the modules whose
@@ -891,6 +919,8 @@ impl Bundler {
       return Vec::new();
     };
     let mut lost_hmr_update = false;
+    let mut merged_modules = FxHashMap::default();
+    let mut resend_modules = FxHashMap::default();
     HmrStage::new(HmrStageInput {
       fs: self.bundle_factory.fs.clone(),
       options: Arc::clone(&self.bundle_factory.options),
@@ -899,6 +929,8 @@ impl Bundler {
       cache: &mut self.cache,
       next_hmr_patch_id: Arc::default(),
       lost_hmr_update: &mut lost_hmr_update,
+      merged_modules: &mut merged_modules,
+      resend_modules: &mut resend_modules,
     })
     .static_import_phases(stable_ids)
   }
@@ -917,6 +949,8 @@ impl Bundler {
       return Vec::new();
     };
     let mut lost_hmr_update = false;
+    let mut merged_modules = FxHashMap::default();
+    let mut resend_modules = FxHashMap::default();
     HmrStage::new(HmrStageInput {
       fs: self.bundle_factory.fs.clone(),
       options: Arc::clone(&self.bundle_factory.options),
@@ -925,6 +959,8 @@ impl Bundler {
       cache: &mut self.cache,
       next_hmr_patch_id: Arc::default(),
       lost_hmr_update: &mut lost_hmr_update,
+      merged_modules: &mut merged_modules,
+      resend_modules: &mut resend_modules,
     })
     .static_import_edges(stable_ids)
   }
@@ -964,6 +1000,8 @@ impl Bundler {
       plugin_driver: Arc::clone(plugin_driver),
       cache: &mut self.cache,
       lost_hmr_update: &mut self.lost_hmr_update,
+      merged_modules: &mut self.hmr_merged_modules,
+      resend_modules: &mut self.hmr_resend_modules,
       next_hmr_patch_id,
     });
     hmr_stage
@@ -1006,6 +1044,8 @@ impl Bundler {
       cache: &mut self.cache,
       next_hmr_patch_id: Arc::default(),
       lost_hmr_update: &mut lost_hmr_update,
+      merged_modules: &mut self.hmr_merged_modules,
+      resend_modules: &mut self.hmr_resend_modules,
     })
     .changed_commonjs_read()
   }

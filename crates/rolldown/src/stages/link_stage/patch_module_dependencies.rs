@@ -62,6 +62,19 @@ impl LinkStage<'_> {
           }
         };
 
+        // The modules that a later `inlineConst` pass folded into the constants that this module
+        // reads. Kept apart from `extended_dependencies`: no included statement names them, so
+        // they only make the module load them. See `IncludeContext::inlined_constant_folded_owners`.
+        let mut folded_constant_owners = FxIndexSet::default();
+        let mut note_folded_constant_owners = |canonical_ref: SymbolRef| {
+          if self.inlined_constant_folded_owners.is_empty() {
+            return;
+          }
+          if let Some(owners) = self.inlined_constant_folded_owners.get(&canonical_ref) {
+            folded_constant_owners.extend(owners.iter().copied());
+          }
+        };
+
         meta.referenced_symbols_by_entry_point_chunk.iter().for_each(
           |(symbol_ref, _came_from_cjs)| {
             let canonical_ref = self.symbols.canonical_ref_for(*symbol_ref);
@@ -84,6 +97,7 @@ impl LinkStage<'_> {
           {
             for &local_ref in module.named_imports.keys() {
               let canonical_ref = self.symbols.canonical_ref_for(local_ref);
+              note_folded_constant_owners(canonical_ref);
               let namespace_owner = self
                 .symbols
                 .get(canonical_ref)
@@ -112,6 +126,7 @@ impl LinkStage<'_> {
                     extended_dependencies.insert(ns.namespace_ref.owner);
                   }
                   note_external_interop(canonical_ref);
+                  note_folded_constant_owners(canonical_ref);
                 }
                 rolldown_common::SymbolOrMemberExprRef::MemberExpr(member_expr) => {
                   if let Some(sym_ref) =
@@ -124,6 +139,7 @@ impl LinkStage<'_> {
                       extended_dependencies.insert(ns.namespace_ref.owner);
                     }
                     note_external_interop(canonical_ref);
+                    note_folded_constant_owners(canonical_ref);
                   }
                 }
               });
@@ -184,6 +200,14 @@ impl LinkStage<'_> {
           if let Some(exec_deps) = &mut execution_dependencies {
             exec_deps.insert(runtime_id);
           }
+        }
+        let extra_constant_loads: Vec<ModuleIdx> = folded_constant_owners
+          .into_iter()
+          .filter(|&dep| dep != module_idx && self.metas[dep].is_included)
+          .collect();
+        load_dependencies.extend(extra_constant_loads.iter().copied());
+        if let Some(exec_deps) = &mut execution_dependencies {
+          exec_deps.extend(extra_constant_loads);
         }
         (
           module_idx,

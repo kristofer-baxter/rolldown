@@ -7,6 +7,9 @@ use rolldown_common::{
   SymbolOrMemberExprRef, SymbolRef, UsedSymbolRefsBuilder, UsedSymbolRefsView, WrapKind,
   dynamic_import_usage::DynamicImportExportsUsage, side_effects::DeterminedSideEffects,
 };
+#[cfg(not(target_family = "wasm"))]
+use rolldown_utils::rayon::IndexedParallelIterator;
+use rolldown_utils::rayon::{IntoParallelRefIterator, ParallelIterator};
 use rolldown_utils::{BitSet, indexmap::FxIndexMap};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1010,86 +1013,87 @@ impl GenerateStage<'_> {
   ) -> AtomDependencyGraphs {
     let strict_execution_order = self.options.is_strict_execution_order_enabled();
 
-    let mut reachability = Vec::with_capacity(atoms.len());
-    let mut cycle = Vec::with_capacity(atoms.len());
-    for (atom_idx, atom) in atoms.iter().enumerate() {
-      let mut reachability_deps = FxHashSet::default();
-      let mut cycle_deps = FxHashSet::default();
-      let add = |dep_module_idx: ModuleIdx, dependencies: &mut FxHashSet<usize>| {
-        if let Some(dep_atom_idx) = module_to_atom_idx[dep_module_idx]
-          && dep_atom_idx != atom_idx
-        {
-          dependencies.insert(dep_atom_idx);
-        }
-      };
-      for &module_idx in &atom.modules {
-        if strict_execution_order {
-          // Strict lowering can turn linked import records back into `init_*` imports. Unless the
-          // fold keeps the chunk graph acyclic, only reachability needs them.
-          for &dep_module_idx in &self.link_output.metas[module_idx].dependencies {
-            add(dep_module_idx, &mut reachability_deps);
+    let (reachability, cycle) = atoms
+      .par_iter()
+      .enumerate()
+      .map(|(atom_idx, atom)| {
+        let mut reachability_deps = FxHashSet::default();
+        let mut cycle_deps = FxHashSet::default();
+        let add = |dep_module_idx: ModuleIdx, dependencies: &mut FxHashSet<usize>| {
+          if let Some(dep_atom_idx) = module_to_atom_idx[dep_module_idx]
+            && dep_atom_idx != atom_idx
+          {
+            dependencies.insert(dep_atom_idx);
           }
-          if keep_acyclic {
-            if !crate::utils::native_records::runtime_module_semantics_enabled(self.options)
-              || raw_commonjs
-            {
-              for &dep_module_idx in &self.link_output.metas[module_idx].dependencies {
-                add(dep_module_idx, &mut cycle_deps);
-              }
-            } else {
-              for dep_module_idx in self.predicted_static_import_targets(module_idx) {
-                add(dep_module_idx, &mut cycle_deps);
-              }
-              let mut service_targets = vec![];
-              self.entry_export_service_targets(
-                module_idx,
-                used_symbol_refs_builder.view(),
-                true,
-                &mut service_targets,
-              );
-              for dep_module_idx in service_targets {
-                add(dep_module_idx, &mut cycle_deps);
+        };
+        for &module_idx in &atom.modules {
+          if strict_execution_order {
+            // Strict lowering can turn linked import records back into `init_*` imports. Unless the
+            // fold keeps the chunk graph acyclic, only reachability needs them.
+            for &dep_module_idx in &self.link_output.metas[module_idx].dependencies {
+              add(dep_module_idx, &mut reachability_deps);
+            }
+            if keep_acyclic {
+              if !crate::utils::native_records::runtime_module_semantics_enabled(self.options)
+                || raw_commonjs
+              {
+                for &dep_module_idx in &self.link_output.metas[module_idx].dependencies {
+                  add(dep_module_idx, &mut cycle_deps);
+                }
+              } else {
+                for dep_module_idx in self.predicted_static_import_targets(module_idx) {
+                  add(dep_module_idx, &mut cycle_deps);
+                }
+                let mut service_targets = vec![];
+                self.entry_export_service_targets(
+                  module_idx,
+                  used_symbol_refs_builder.view(),
+                  true,
+                  &mut service_targets,
+                );
+                for dep_module_idx in service_targets {
+                  add(dep_module_idx, &mut cycle_deps);
+                }
               }
             }
+            continue;
           }
-          continue;
-        }
-        for dep_module_idx in self.predicted_static_import_targets(module_idx) {
-          add(dep_module_idx, &mut reachability_deps);
-          add(dep_module_idx, &mut cycle_deps);
-        }
+          for dep_module_idx in self.predicted_static_import_targets(module_idx) {
+            add(dep_module_idx, &mut reachability_deps);
+            add(dep_module_idx, &mut cycle_deps);
+          }
 
-        let mut service_targets = vec![];
-        self.entry_export_service_targets(
-          module_idx,
-          used_symbol_refs_builder.view(),
-          true,
-          &mut service_targets,
-        );
-        for dep_module_idx in service_targets {
-          add(dep_module_idx, &mut cycle_deps);
-        }
-
-        let entry_hosted_by_own_chunk = atom.dependent_entries.bit_count() == 1
-          && atom.dependent_entries.index_of_one().next().is_some_and(|entry_bit| {
-            flattened_entry_modules.get(entry_bit as usize) == Some(&module_idx)
-          });
-        if entry_hosted_by_own_chunk {
           let mut service_targets = vec![];
           self.entry_export_service_targets(
             module_idx,
             used_symbol_refs_builder.view(),
-            false,
+            true,
             &mut service_targets,
           );
           for dep_module_idx in service_targets {
-            add(dep_module_idx, &mut reachability_deps);
+            add(dep_module_idx, &mut cycle_deps);
+          }
+
+          let entry_hosted_by_own_chunk = atom.dependent_entries.bit_count() == 1
+            && atom.dependent_entries.index_of_one().next().is_some_and(|entry_bit| {
+              flattened_entry_modules.get(entry_bit as usize) == Some(&module_idx)
+            });
+          if entry_hosted_by_own_chunk {
+            let mut service_targets = vec![];
+            self.entry_export_service_targets(
+              module_idx,
+              used_symbol_refs_builder.view(),
+              false,
+              &mut service_targets,
+            );
+            for dep_module_idx in service_targets {
+              add(dep_module_idx, &mut reachability_deps);
+            }
           }
         }
-      }
-      reachability.push(reachability_deps.into_iter().collect());
-      cycle.push(cycle_deps.into_iter().collect());
-    }
+        (reachability_deps.into_iter().collect(), cycle_deps.into_iter().collect())
+      })
+      .unzip();
     AtomDependencyGraphs { reachability, cycle }
   }
 

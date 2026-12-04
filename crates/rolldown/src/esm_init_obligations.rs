@@ -1053,10 +1053,16 @@ fn eager_forwarder_discharges_own_hops(
   ctx.stmt_infos[module_idx].iter_enumerated_without_namespace_stmt().all(
     |(stmt_idx, stmt_info)| {
       stmt_info.import_records.iter().all(|rec_idx| {
-        module.import_records[*rec_idx].kind != ImportKind::Import
-          || (meta.stmt_info_included.has_bit(stmt_idx)
-            && !ctx.order_wrap_state.is_nested_reexport_record(module_idx, *rec_idx)
-            && !ctx.order_wrap_state.is_consumer_local_reexport_record(module_idx, *rec_idx))
+        let rec = &module.import_records[*rec_idx];
+        rec.kind != ImportKind::Import
+          || record_is_init_obligation(
+            ObligationPurpose::Emit,
+            ctx.order_wrap_state,
+            module,
+            rec,
+            *rec_idx,
+            meta.stmt_info_included.has_bit(stmt_idx),
+          )
       })
     },
   )

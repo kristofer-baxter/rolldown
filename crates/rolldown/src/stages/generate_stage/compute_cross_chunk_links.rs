@@ -12,7 +12,7 @@ use itertools::{Itertools, multizip};
 use oxc_index::{IndexVec, index_vec};
 use oxc_str::CompactStr;
 use rolldown_common::{
-  ChunkIdx, ChunkKind, ChunkMeta, CrossChunkImportItem, EntryPointKind, ExportsKind, ImportKind,
+  ChunkIdx, ChunkKind, ChunkMeta, CrossChunkImportItem, EntryPointKind, ImportKind,
   ImportRecordIdx, ImportRecordMeta, Module, ModuleIdx, NamedImport, NormalModule, OutputFormat,
   PostChunkOptimizationOperation, PreserveEntrySignatures, RUNTIME_HELPER_NAMES, ResolvedExport,
   ResolvedImportRecord, RuntimeHelper, Specifier, SymbolOrMemberExprRef, SymbolRef, SymbolRefDb,
@@ -803,9 +803,19 @@ impl GenerateStage<'_> {
     }) || self.read_constants(importer).into_iter().any(|symbol| {
       let module_idx = symbol.owner;
       // Included constant references survive the filter in predicted_static_import_targets.
-      chunk_graph.module_to_chunk[module_idx] == Some(importee)
+      (chunk_graph.module_to_chunk[module_idx] == Some(importee)
         && meta.load_dependencies.contains(&module_idx)
-        && self.keeps_constant_read(symbol)
+        && self.keeps_constant_read(symbol))
+        || self
+          .link_output
+          .inlined_constant_folded_owners
+          .get(&symbol)
+          .is_some_and(|folded_owners| {
+            folded_owners.iter().any(|&folded_owner| {
+              chunk_graph.module_to_chunk[folded_owner] == Some(importee)
+                && meta.load_dependencies.contains(&folded_owner)
+            })
+          })
     })
   }
 
@@ -1514,13 +1524,6 @@ impl GenerateStage<'_> {
               depended_symbols,
               entry.idx,
             );
-          }
-
-          if matches!(self.options.format, OutputFormat::Cjs)
-            && matches!(entry.exports_kind, ExportsKind::Esm)
-          {
-            depended_symbols.insert(self.link_output.runtime.resolve_symbol("__toCommonJS"));
-            depended_symbols.insert(entry.namespace_object_ref);
           }
         }
 
@@ -2483,37 +2486,39 @@ impl GenerateStage<'_> {
           // to be loaded when it or a dependency has side effects.
           let mut predicted_targets = None;
           for constant in self.read_constants(module_idx) {
-            let owner = constant.owner;
-            // A module behind an order wrapper runs when its init is called, so a bare import of
-            // its chunk would only load that chunk earlier.
-            if self.options.is_strict_execution_order_enabled()
-              && order_state.esm_init_target(owner, &self.link_output.metas[owner]).is_some()
+            let folded_owners = self.link_output.inlined_constant_folded_owners.get(&constant);
+            let direct_owner = self.keeps_constant_read(constant).then_some(constant.owner);
+            for owner in
+              direct_owner.into_iter().chain(folded_owners.into_iter().flatten().copied())
             {
-              continue;
+              // A module behind an order wrapper runs when its init is called, so a bare import of
+              // its chunk would only load that chunk earlier.
+              if self.options.is_strict_execution_order_enabled()
+                && order_state.esm_init_target(owner, &self.link_output.metas[owner]).is_some()
+              {
+                continue;
+              }
+              let Some(owner_chunk_idx) = chunk_graph.module_to_chunk[owner] else {
+                continue;
+              };
+              if owner_chunk_idx == chunk_id {
+                continue;
+              }
+              // The already-loaded cycle check sees only predicted edges.
+              if !predicted_targets
+                .get_or_insert_with(|| {
+                  self
+                    .predicted_static_import_targets(module_idx)
+                    .into_iter()
+                    .collect::<FxHashSet<_>>()
+                })
+                .contains(&owner)
+              {
+                continue;
+              }
+              index_cross_chunk_imports[chunk_id].insert(owner_chunk_idx);
+              index_imports_from_other_chunks[chunk_id].entry(owner_chunk_idx).or_default();
             }
-            if !self.keeps_constant_read(constant) {
-              continue;
-            }
-            let Some(owner_chunk_idx) = chunk_graph.module_to_chunk[owner] else {
-              continue;
-            };
-            if owner_chunk_idx == chunk_id {
-              continue;
-            }
-            // The already-loaded cycle check sees only predicted edges.
-            if !predicted_targets
-              .get_or_insert_with(|| {
-                self
-                  .predicted_static_import_targets(module_idx)
-                  .into_iter()
-                  .collect::<FxHashSet<_>>()
-              })
-              .contains(&owner)
-            {
-              continue;
-            }
-            index_cross_chunk_imports[chunk_id].insert(owner_chunk_idx);
-            index_imports_from_other_chunks[chunk_id].entry(owner_chunk_idx).or_default();
           }
 
           // Runtime module may have side effects (e.g. dev/HMR mode) without an import record.

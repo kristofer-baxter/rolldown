@@ -15,7 +15,7 @@ use oxc_traverse::traverse_mut;
 use rolldown_common::{
   ClientHmrInput, ClientHmrUpdate, ExportsKind, HmrLazyChunkOutput, HmrPatch, HmrStampTable,
   HmrUpdate, HybridIndexVec, ImportKind, ImportRecordIdx, ImportRecordMeta, ImporterRecord,
-  IndexModules, Module, ModuleIdx, ModuleTable, NormalModule, ScanMode, Specifier,
+  IndexModules, Module, ModuleId, ModuleIdx, ModuleTable, NormalModule, ScanMode, Specifier,
   WatcherChangeKind, is_lazy_proxy, lazy_proxy_target, side_effects::DeterminedSideEffects,
   write_lazy_proxy_id,
 };
@@ -36,6 +36,7 @@ use sugar_path::SugarPath;
 
 use crate::{
   SharedOptions, SharedResolver,
+  bundler::HmrMergedModule,
   hmr::hmr_ast_finalizer::HmrAstFinalizer,
   module_loader::{ModuleLoader, module_loader::ModuleLoaderOutput},
   stages::{link_stage::Reachability, scan_stage::NormalizedScanStageOutput},
@@ -54,6 +55,12 @@ pub struct HmrStageInput<'a, Fs: FileSystem + Clone + 'static> {
   pub plugin_driver: SharedPluginDriver,
   pub cache: &'a mut ScanStageCache,
   pub lost_hmr_update: &'a mut bool,
+  /// `compute_hmr_update_for_file_changes` adds the modules it merged.
+  pub merged_modules: &'a mut FxHashMap<ModuleId, HmrMergedModule>,
+  /// See `Bundler::mark_hmr_merged_modules_read_again`. `compute_hmr_update_for_file_changes`
+  /// ships these modules without the unchanged-output check, compares their interop with the
+  /// one recorded here and with the graph's one, and removes the ones it merged.
+  pub resend_modules: &'a mut FxHashMap<ModuleId, (ExportsKind, bool)>,
   pub next_hmr_patch_id: Arc<AtomicU32>,
 }
 
@@ -387,7 +394,10 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
         .iter()
         .filter(|module_idx| !hook_selected_modules.contains(*module_idx))
         .filter_map(|module_idx| {
-          self.module_table().modules[*module_idx].as_normal()?;
+          let module = self.module_table().modules[*module_idx].as_normal()?;
+          if self.resend_modules.contains_key(&module.id) {
+            return None;
+          }
           let ecma_ast = self.index_ecma_ast()[*module_idx].as_ref()?;
           Some(ModuleRenderInput {
             idx: *module_idx,
@@ -823,7 +833,10 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     let pre_rebuild_interop = changed_modules
       .iter()
       .filter_map(|module_idx| {
-        Some((*module_idx, importee_interop(modules[*module_idx].as_normal()?)))
+        let module = modules[*module_idx].as_normal()?;
+        let graph = importee_interop(module);
+        let recorded = self.resend_modules.get(&module.id).copied().unwrap_or(graph);
+        Some((*module_idx, (graph, recorded)))
       })
       .collect::<FxHashMap<_, _>>();
     // The changed modules that called `import.meta.hot.invalidate()` before the edit: a page runs
@@ -914,6 +927,23 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       *self.lost_hmr_update = true;
       let plugin_driver = Arc::clone(&self.plugin_driver);
       self.cache.merge(module_loader_output.into(), &plugin_driver)?;
+      // A new module counts too: when its file is in `changed_file_paths`, the rebuild finds it
+      // in the graph now and reads it again.
+      let modules = &self.input.cache.get_snapshot().module_table.modules;
+      for module in changed_modules
+        .iter()
+        .chain(new_added_modules.iter())
+        .filter_map(|module_idx| modules[*module_idx].as_normal())
+      {
+        self.input.resend_modules.remove(&module.id);
+        self.input.merged_modules.insert(
+          module.id.clone(),
+          HmrMergedModule {
+            source: module.ecma_view.source.clone(),
+            interop: importee_interop(module),
+          },
+        );
+      }
       pre_rebuild_reached = self.reachability.0.take();
 
       let options = Arc::clone(&self.options);
@@ -1258,7 +1288,9 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       .filter(|module_idx| {
         let before = pre_rebuild_interop.get(module_idx);
         let after = modules[*module_idx].as_normal().map(importee_interop);
-        before.is_some_and(|before| after.is_some_and(|after| *before != after))
+        before.is_some_and(|(graph, recorded)| {
+          after.is_some_and(|after| *graph != after || *recorded != after)
+        })
       })
       .collect::<FxHashSet<_>>();
     // A lazy proxy is left out: it never runs in the client, because `requestLazy` runs the real
