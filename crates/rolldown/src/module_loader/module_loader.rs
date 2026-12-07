@@ -183,6 +183,24 @@ pub struct ModuleLoaderOutput {
   pub deferred_write_constants_map: FxHashMap<ModuleIdx, Vec<DeferredWriteConstant>>,
 }
 
+struct ContextLoadSender(SharedPluginDriver);
+
+impl ContextLoadSender {
+  fn set(
+    plugin_driver: &SharedPluginDriver,
+    tx: tokio::sync::mpsc::UnboundedSender<ModuleLoaderMsg>,
+  ) -> BuildResult<Self> {
+    plugin_driver.set_context_load_modules_tx(Some(tx))?;
+    Ok(Self(Arc::clone(plugin_driver)))
+  }
+}
+
+impl Drop for ContextLoadSender {
+  fn drop(&mut self) {
+    let _ = self.0.set_context_load_modules_tx(None);
+  }
+}
+
 impl<Fs: FileSystem + Clone> Drop for ModuleLoader<'_, Fs> {
   fn drop(&mut self) {
     self.tasks.abort_all();
@@ -591,6 +609,12 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
     &mut self,
     fetch_mode: ScanMode<ResolvedId>,
   ) -> BuildResult<ModuleLoaderOutput> {
+    // Allow `await pluginContext.load` during module loading; disallow it in `buildStart` where
+    // the loader loop is not yet draining messages.
+    let _context_load_sender = ContextLoadSender::set(
+      &self.shared_context.plugin_driver,
+      self.shared_context.tx.clone(),
+    )?;
     let mut all_warnings = vec![];
     // How many of `errors` module tasks reported, for `unreached`.
     let mut module_task_errors = 0;

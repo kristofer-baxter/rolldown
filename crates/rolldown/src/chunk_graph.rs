@@ -24,8 +24,11 @@ pub struct ChunkGraph {
   /// Module to chunk that contains the module
   pub module_to_chunk: IndexVec<ModuleIdx, Option<ChunkIdx>>,
   pub entry_module_to_entry_chunk: FxHashMap<ModuleIdx, ChunkIdx>,
-  /// If the namespace is not merged, `Key` == `Value`.
-  /// If the namespace is merged, `Key` is the original namespace symbol, and `Value` is the linked namespace symbol.
+  /// Maps each CJS namespace symbol in a chunk to the first (`import_cjs`) namespace symbol in
+  /// that chunk's merge group. When `import_cjs` is re-exported from the chunk, `SymbolRefDb`
+  /// links the group to the re-export alias instead so exported and internal references share one
+  /// binding name; this map still points at `import_cjs` so only the remaining `toESM`
+  /// declarations are omitted by the finalizer.
   pub finalized_cjs_ns_map_idx_vec: IndexVec<ChunkIdx, FxHashMap<SymbolRef, SymbolRef>>,
   pub static_imports: IndexVec<ChunkIdx, Vec<StaticImport>>,
   /// This map stores the reference IDs from `this.emitFile({ type: 'chunk' })`.

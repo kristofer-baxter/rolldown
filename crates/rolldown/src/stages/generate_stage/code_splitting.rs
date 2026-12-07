@@ -23,7 +23,7 @@ use rolldown_common::{
   ImportRecordMeta, IndexModules, Module, ModuleId, ModuleIdx, ModuleNamespaceIncludedReason,
   ModuleTag, ModuleTagBitSet, ModuleTagRegistry, ModuleType, NormalModule, OutputExports,
   OutputFormat, PostChunkOptimizationOperation, PreserveEntrySignatures, RetainedExportSymbols,
-  StmtInfos, SymbolRef, UsedSymbolRefs, UsedSymbolRefsBuilder, WrapKind,
+  StmtInfos, SymbolRef, SymbolRefDb, UsedSymbolRefs, UsedSymbolRefsBuilder, WrapKind,
 };
 use rolldown_error::BuildResult;
 use rolldown_std_utils::PathBufExt as _;
@@ -599,17 +599,29 @@ impl GenerateStage<'_> {
       }
     }
 
-    for (chunk_idx, mut safely_merge_cjs_ns_map) in chunk_list.into_iter_enumerated() {
+    for (chunk_idx, safely_merge_cjs_ns_map) in chunk_list.into_iter_enumerated() {
       let finalized_cjs_ns_map = &mut chunk_graph.finalized_cjs_ns_map_idx_vec[chunk_idx];
-      for symbol_refs in safely_merge_cjs_ns_map.values_mut() {
-        let mut iter = symbol_refs.iter();
-        let first = iter.next();
-        if let Some(first) = first {
-          finalized_cjs_ns_map.insert(*first, *first);
-          for symbol_ref in iter {
-            self.link_output.symbol_db.link(*symbol_ref, *first);
-            finalized_cjs_ns_map.insert(*symbol_ref, *first);
+      for symbol_refs in safely_merge_cjs_ns_map.values() {
+        let &[first, ref rest @ ..] = symbol_refs.as_slice() else {
+          continue;
+        };
+        let link_root = cjs_namespace_link_root(
+          &chunk_graph.chunk_table[chunk_idx],
+          &self.link_output.symbol_db,
+          symbol_refs,
+        );
+        for &symbol_ref in symbol_refs {
+          if symbol_ref != link_root {
+            self.link_output.symbol_db.link(symbol_ref, link_root);
           }
+        }
+        // `finalized_cjs_ns_map` records which `var import_cjs = __toESM(...)` declaration stays
+        // in the output (`key == value` means keep). That must remain `first` even when
+        // `link_root` is a re-export symbol in another module whose own `import_cjs` declaration
+        // was eliminated at link time.
+        finalized_cjs_ns_map.insert(first, first);
+        for &symbol_ref in rest {
+          finalized_cjs_ns_map.insert(symbol_ref, first);
         }
       }
     }
@@ -1776,3 +1788,25 @@ fn propagate_has_dynamic_exports(
   invalidate_modules.remove(&target);
   has_dynamic_exports
 }
+
+/// The symbol that the merged CommonJS namespaces `symbols` of `chunk` link to. `symbols` is in
+/// execution order. The root is the first symbol whose canonical symbol is a key of
+/// `exports_to_other_chunks` (another chunk imports it, or its entry chunk exports it), else the
+/// first symbol. `commit_cross_chunk_links` builds that table before the merges, and a read in
+/// `cjs` output looks it up by the canonical symbol after them. Thus the canonical symbol of each
+/// key must stay a key. A second key can link to the root: the chunk then exports one object under
+/// two names.
+fn cjs_namespace_link_root(
+  chunk: &Chunk,
+  symbol_db: &SymbolRefDb,
+  symbols: &[SymbolRef],
+) -> SymbolRef {
+  symbols
+    .iter()
+    .copied()
+    .find(|symbol_ref| {
+      chunk.exports_to_other_chunks.contains_key(&symbol_db.canonical_ref_for(*symbol_ref))
+    })
+    .unwrap_or(symbols[0])
+}
+

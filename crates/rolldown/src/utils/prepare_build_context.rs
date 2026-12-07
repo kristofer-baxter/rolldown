@@ -39,7 +39,10 @@ fn has_non_recursive_dependency_capture(options: &ManualCodeSplittingOptions) ->
   }
 }
 
-fn verify_raw_options(raw_options: &crate::BundlerOptions) -> BuildResult<Vec<BuildDiagnostic>> {
+fn verify_raw_options(
+  raw_options: &crate::BundlerOptions,
+  strict_execution_order: bool,
+) -> BuildResult<Vec<BuildDiagnostic>> {
   let mut warnings: Vec<BuildDiagnostic> = Vec::new();
   let mut errors: Vec<BuildDiagnostic> = Vec::new();
 
@@ -153,10 +156,15 @@ fn verify_raw_options(raw_options: &crate::BundlerOptions) -> BuildResult<Vec<Bu
     // Check if any group's effective `includeDependenciesRecursively` is false, which conflicts with `preserveEntrySignatures`
     if has_non_recursive_dependency_capture(manual_code_splitting) {
       if let Some(preserve_signatures) = &raw_options.preserve_entry_signatures {
-        if matches!(
-          preserve_signatures,
-          PreserveEntrySignatures::Strict | PreserveEntrySignatures::ExportsOnly
-        ) {
+        let is_conflicting = match preserve_signatures {
+          // Under `strictExecutionOrder`, the non-recursive chunk optimizer is not run, so an
+          // entry chunk keeps the exact export signature `strict` requires even when another
+          // manual group sets `includeDependenciesRecursively: false`.
+          PreserveEntrySignatures::Strict => !strict_execution_order,
+          PreserveEntrySignatures::ExportsOnly => true,
+          PreserveEntrySignatures::AllowExtension | PreserveEntrySignatures::False => false,
+        };
+        if is_conflicting {
           errors.push(BuildDiagnostic::invalid_option(
             InvalidOptionType::IncludeDependenciesRecursivelyWithConflictPreserveEntrySignatures(
               preserve_signatures.to_string(),
@@ -239,7 +247,22 @@ fn inline_common_chunks_max_size_is_valid(max_size: f64) -> bool {
 pub fn prepare_build_context(
   mut raw_options: crate::BundlerOptions,
 ) -> BuildResult<PrepareBuildContext> {
-  let mut warnings = verify_raw_options(&raw_options)?;
+  // `experimentalInlineCommonChunks` needs wrap-all strict execution order, so it turns the option
+  // on when the user left it out; `verify_raw_options` rejects an explicit `false`. Compute the
+  // effective setting first so option verification can see it.
+  let inline_common_chunks_enabled = raw_options
+    .code_splitting
+    .as_ref()
+    .and_then(|mode| match mode {
+      CodeSplittingMode::Advanced(options) => options.experimental_inline_common_chunks.as_ref(),
+      CodeSplittingMode::Bool(_) => None,
+    })
+    .and_then(|options| options.max_size)
+    .is_some_and(|max_size| inline_common_chunks_max_size_is_valid(max_size) && max_size > 0.0);
+  let strict_execution_order =
+    raw_options.strict_execution_order.unwrap_or(inline_common_chunks_enabled);
+
+  let mut warnings = verify_raw_options(&raw_options, strict_execution_order)?;
 
   let format = raw_options.format.unwrap_or(crate::OutputFormat::Esm);
 
@@ -265,10 +288,6 @@ pub fn prepare_build_context(
       max_size: options.max_size.unwrap_or(0.0) as usize,
       exclude: options.exclude.clone().unwrap_or_default(),
     });
-  // `experimentalInlineCommonChunks` needs wrap-all strict execution order, so it turns the option
-  // on when the user left it out; `verify_raw_options` rejected an explicit `false`.
-  let strict_execution_order =
-    raw_options.strict_execution_order.unwrap_or_else(|| inline_common_chunks.is_some());
 
   let preserve_entry_signatures = if let Some(manual_code_splitting) = &manual_code_splitting
     && has_non_recursive_dependency_capture(manual_code_splitting)

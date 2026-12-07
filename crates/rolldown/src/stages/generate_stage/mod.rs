@@ -445,8 +445,13 @@ impl<'a> GenerateStage<'a> {
     debug_span!("deconflict_chunk_symbols").in_scope(|| {
       // Borrow the chunk table mutably alongside the assignment tables it does not touch, so
       // deconflicting can attribute recorded external interop to the chunk it belongs to.
-      let ChunkGraph { chunk_table, module_to_chunk, post_chunk_optimization_operations, .. } =
-        &mut chunk_graph;
+      let ChunkGraph {
+        chunk_table,
+        module_to_chunk,
+        post_chunk_optimization_operations,
+        finalized_cjs_ns_map_idx_vec,
+        ..
+      } = &mut chunk_graph;
       let chunk_assignments =
         ChunkAssignments::new(&*module_to_chunk, &*post_chunk_optimization_operations);
       let inline_names = chunk_table
@@ -466,6 +471,7 @@ impl<'a> GenerateStage<'a> {
             self.options,
             &index_chunk_id_to_name,
             chunk_assignments,
+            finalized_cjs_ns_map_idx_vec,
             inline_naming_inputs.get(&chunk_idx),
           );
           if chunk.pre_rendered_chunk.is_none()
@@ -694,8 +700,13 @@ impl<'a> GenerateStage<'a> {
     }
 
     {
-      let ChunkGraph { chunk_table, module_to_chunk, post_chunk_optimization_operations, .. } =
-        &mut cached_relink.chunk_graph;
+      let ChunkGraph {
+        chunk_table,
+        module_to_chunk,
+        post_chunk_optimization_operations,
+        finalized_cjs_ns_map_idx_vec,
+        ..
+      } = &mut cached_relink.chunk_graph;
       let chunk_assignments =
         ChunkAssignments::new(&*module_to_chunk, &*post_chunk_optimization_operations);
       for &(_module_idx, chunk_idx, _) in dirty_modules_with_used {
@@ -708,6 +719,7 @@ impl<'a> GenerateStage<'a> {
           self.options,
           &cached_relink.index_chunk_id_to_name,
           chunk_assignments,
+          finalized_cjs_ns_map_idx_vec,
           None,
         );
         if chunk.pre_rendered_chunk.is_none()
@@ -2033,11 +2045,13 @@ impl<'a> GenerateStage<'a> {
         .get(&rec.namespace_ref)
         .copied()
         .map(sym_id_key);
+      let canonical_ns = sym_id_key(self.link_output.symbol_db.canonical_ref_for(rec.namespace_ref));
       h.write_val(&(
         rec.kind as u8,
         rec.meta.bits(),
         rec.resolved_module.map(ModuleIdx::raw),
         merged_cjs_ns,
+        canonical_ns,
       ));
       if let Some(importee_idx) = rec.resolved_module {
         let ext_path = self.link_output.module_table[importee_idx].as_external().map(|e| {

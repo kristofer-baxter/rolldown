@@ -16,6 +16,7 @@ use crate::{
   },
 };
 use arcstr::ArcStr;
+use oxc_index::IndexVec;
 use rolldown_common::{
   Chunk, ChunkIdx, ChunkKind, GetLocalDb, ImportKind, ModuleIdx, NormalModule,
   NormalizedBundlerOptions, OutputFormat, StmtInfo, SymbolRef, WrapKind,
@@ -54,6 +55,7 @@ pub fn deconflict_chunk_symbols(
   options: &NormalizedBundlerOptions,
   index_chunk_id_to_name: &FxHashMap<ChunkIdx, ArcStr>,
   chunk_assignments: ChunkAssignments<'_>,
+  finalized_cjs_ns_maps: &IndexVec<ChunkIdx, FxHashMap<SymbolRef, SymbolRef>>,
   inline: Option<&InlineNamingInput>,
 ) -> Option<FileInlineNames> {
   let format = options.format;
@@ -63,6 +65,13 @@ pub fn deconflict_chunk_symbols(
     Some(inline) => (&inline.modules, &inline.chunks),
     None => (&chunk.modules, &own_chunk),
   };
+  let nonempty_cjs_ns_maps: Vec<&FxHashMap<SymbolRef, SymbolRef>> = chunks
+    .iter()
+    .filter_map(|&idx| {
+      let map = &finalized_cjs_ns_maps[idx];
+      (!map.is_empty()).then_some(map)
+    })
+    .collect();
   let inner_binding_names = InnerBindingNames::new(
     modules
       .iter()
@@ -174,7 +183,13 @@ pub fn deconflict_chunk_symbols(
             let symbol_ref = declared_symbol.inner();
             let canonical_ref = link_output.symbol_db.canonical_ref_for(symbol_ref);
             // Import statement declared some symbols that come from other module, those symbol should be skipped
-            if canonical_ref.owner != module.idx {
+            // The first importer of a merged CommonJS namespace declares it (`merge_cjs_namespace`),
+            // so the namespace is named there, also when a later importer owns its canonical symbol.
+            let naming_owner = nonempty_cjs_ns_maps
+              .iter()
+              .find_map(|map| map.get(&canonical_ref))
+              .map_or(canonical_ref.owner, |first| first.owner);
+            if naming_owner != module.idx {
               continue;
             }
             // In a CJS-wrapped module only facade symbols (the `require_foo` wrapper, namespace
