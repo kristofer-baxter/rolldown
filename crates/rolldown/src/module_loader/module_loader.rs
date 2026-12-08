@@ -340,7 +340,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
     // Retry only files the graph still needs, judged on the freshest edge
     // state, where modules re-scanned by this failed scan already updated
     // their edges.
-    let pending_rescans =
+    let (pending_rescans, unreached) =
       self.cache.still_needed(&self.intermediate_normal_modules.importers, scanned_resolved_ids);
     self.intermediate_normal_modules.importers = self.cache.derive_importers_from_snapshot();
     self.cache.modules_with_changed_importers.clear();
@@ -348,6 +348,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
       self.cache.barrel_state = backup;
     }
     self.cache.pending_rescans = pending_rescans;
+    self.cache.mark_fetch_when_reached(unreached);
   }
 
   /// The modules whose tasks failed in this partial scan, whose slots stay empty.
@@ -673,11 +674,20 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
     // previous aborted scan (`pending_rescans`) are retried alongside.
     let mut changed_resolved_ids = Vec::new();
     let mut seen_changed_ids = FxHashSet::default();
-    for resolved_id in
-      fetch_mode.iter().cloned().chain(std::mem::take(&mut self.cache.pending_rescans))
-    {
+    let pending_rescans = std::mem::take(&mut self.cache.pending_rescans)
+      .into_iter()
+      .filter(|queued| !self.cache.is_deleted_module(&queued.id));
+    for resolved_id in fetch_mode.iter().cloned().chain(pending_rescans) {
       if seen_changed_ids.insert(resolved_id.id.clone()) {
         changed_resolved_ids.push(resolved_id);
+      }
+    }
+    for idx in self.cache.fetch_when_reached.iter().copied() {
+      self.cache.barrel_state.barrel_infos.remove(&idx);
+      if let Some(module) =
+        self.cache.snapshot().and_then(|s| s.module_table.modules.get(idx)).and_then(Module::as_normal)
+      {
+        self.shared_context.plugin_driver.invalidate_context_load_module(&module.id);
       }
     }
     for resolved_id in changed_resolved_ids.iter().cloned() {

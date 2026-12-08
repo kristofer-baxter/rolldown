@@ -474,6 +474,22 @@ impl LinkStage<'_> {
     // Store the final module inclusion results back to metas.
     for (module_idx, meta) in self.metas.iter_mut_enumerated() {
       meta.is_included = is_module_included_vec.has_bit(module_idx);
+      meta.inlined_dynamic_namespace = None;
+      if meta.module_namespace_included_reason
+        == crate::types::linking_metadata::INLINED_DYNAMIC_IMPORT_NAMESPACE_REASON
+      {
+        // Keep getters for known reads and for bindings kept by other code.
+        let used = &mut self.used_symbol_refs_builder;
+        self.stmt_infos[module_idx][StmtInfos::NAMESPACE_STMT_IDX].referenced_symbols.retain(
+          |reference| {
+            let symbol_ref = *reference.symbol_ref();
+            if used.contains(&self.symbols.canonical_ref_for(symbol_ref)) {
+              used.insert(symbol_ref);
+            }
+            used.contains(&symbol_ref)
+          },
+        );
+      }
     }
 
     tracing::trace!(
@@ -749,7 +765,7 @@ fn handle_include_symbol(
   follow_cjs_namespace_alias(ctx, &mut canonical_ref);
 
   let is_simulated_facade_chunk =
-    note_namespace_inclusion_reason(ctx, canonical_ref, include_reason);
+    note_namespace_inclusion_reason(ctx, symbol_ref, canonical_ref, include_reason);
 
   ctx.used_symbol_refs_builder.insert(canonical_ref);
   if ctx.modules[canonical_ref.owner].is_external() {
@@ -1075,18 +1091,33 @@ fn external_importer_modes(
 /// included.
 fn note_namespace_inclusion_reason(
   ctx: &mut IncludeContext,
+  symbol_ref: SymbolRef,
   canonical_ref: SymbolRef,
   include_reason: SymbolIncludeReason,
 ) -> bool {
   let is_module_namespace =
     ctx.modules[canonical_ref.owner].namespace_object_ref() == Some(canonical_ref);
   if is_module_namespace {
-    if include_reason.intersects(SymbolIncludeReason::Normal | SymbolIncludeReason::EntryExport) {
-      ctx.module_namespace_included_reason[canonical_ref.owner]
-        .insert(ModuleNamespaceIncludedReason::Unknown);
+    let owner = canonical_ref.owner;
+    let reasons = &mut ctx.module_namespace_included_reason[owner];
+    let inlined_reason = crate::types::linking_metadata::INLINED_DYNAMIC_IMPORT_NAMESPACE_REASON;
+    let was_partial = *reasons == inlined_reason;
+    if ctx.metas[owner]
+      .inlined_dynamic_namespace
+      .as_ref()
+      .is_some_and(|namespace| namespace.alias == symbol_ref)
+    {
+      reasons.insert(inlined_reason);
+    } else if include_reason
+      .intersects(SymbolIncludeReason::Normal | SymbolIncludeReason::EntryExport)
+    {
+      reasons.insert(ModuleNamespaceIncludedReason::Unknown);
     } else if include_reason.contains(SymbolIncludeReason::ReExportDynamicExports) {
-      ctx.module_namespace_included_reason[canonical_ref.owner]
-        .insert(ModuleNamespaceIncludedReason::ReExportDynamicExports);
+      reasons.insert(ModuleNamespaceIncludedReason::ReExportDynamicExports);
+    }
+    if was_partial && *reasons != inlined_reason {
+      // A later opaque read must visit the full namespace's dependencies.
+      ctx.is_included_vec[owner].clear_bit(StmtInfos::NAMESPACE_STMT_IDX);
     }
     include_reason.intersects(SymbolIncludeReason::SimulatedFacadeChunk)
   } else {
@@ -1202,7 +1233,16 @@ fn handle_include_statement(
     include_kind |= SymbolIncludeReason::JsonDefaultExportSelfReference;
   }
 
-  stmt_info.referenced_symbols.iter().for_each(|reference_ref| {
+  let referenced_symbols = if stmt_info_idx == StmtInfos::NAMESPACE_STMT_IDX
+    && ctx.module_namespace_included_reason[module_idx]
+      == crate::types::linking_metadata::INLINED_DYNAMIC_IMPORT_NAMESPACE_REASON
+    && let Some(namespace) = &ctx.metas[module_idx].inlined_dynamic_namespace
+  {
+    &namespace.referenced_symbols
+  } else {
+    &stmt_info.referenced_symbols
+  };
+  referenced_symbols.iter().for_each(|reference_ref| {
     if let Some(member_expr_resolution) = match reference_ref {
       SymbolOrMemberExprRef::Symbol(_) => None,
       SymbolOrMemberExprRef::MemberExpr(member_expr_ref) => {

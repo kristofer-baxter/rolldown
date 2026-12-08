@@ -9,6 +9,8 @@ use oxc_str::{CompactStr, JSStr};
 use rolldown_common::{ImportRecordIdx, dynamic_import_usage::DynamicImportExportsUsage};
 use rustc_hash::FxHashSet;
 
+use crate::utils::import_options::DYNAMIC_IMPORT_NAMESPACE_UNCERTAIN;
+
 use super::AstScanner;
 
 impl<'me, 'ast: 'me> AstScanner<'me, 'ast> {
@@ -383,6 +385,12 @@ impl<'me, 'ast: 'me> AstScanner<'me, 'ast> {
     symbol_id: SymbolId,
     import_record_idx: ImportRecordIdx,
   ) -> bool {
+    let scoping = self.result.symbol_ref_db.scoping();
+    if !scoping.symbol_redeclarations(symbol_id).is_empty() {
+      self.result.import_records[import_record_idx]
+        .meta
+        .insert(DYNAMIC_IMPORT_NAMESPACE_UNCERTAIN);
+    }
     let info = &mut self.dynamic_import_usage_info;
     match info.dynamic_import_binding_to_import_record_idx.entry(symbol_id) {
       std::collections::hash_map::Entry::Occupied(registered) => {
@@ -397,7 +405,7 @@ impl<'me, 'ast: 'me> AstScanner<'me, 'ast> {
         vacant.insert(import_record_idx);
         info
           .dynamic_import_binding_reference_id
-          .extend(self.result.symbol_ref_db.scoping().get_resolved_reference_ids(symbol_id));
+          .extend(scoping.get_resolved_reference_ids(symbol_id));
         true
       }
     }

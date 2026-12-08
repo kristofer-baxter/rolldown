@@ -9,6 +9,7 @@ use rolldown_common::{
 };
 use rolldown_error::BuildResult;
 use rolldown_plugin::PluginDriver;
+use rolldown_utils::IndexBitSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sugar_path::SugarPath;
 
@@ -533,6 +534,16 @@ pub struct ScanStageCache {
   /// until the files are fixed. HMR updates leave them queued: they do not run `buildEnd`. Only
   /// files the graph still needs are queued; see [`Self::still_needed`].
   pub pending_build_rescans: Vec<ResolvedId>,
+  /// Modules that a failed scan marked `VisitState::Invalidate` because no entry reached them,
+  /// and the modules above them (`Self::still_needed`, `Self::mark_fetch_when_reached`). A later
+  /// scan that resolves an import to one fetches it again, and `Self::merge` clears the mark.
+  /// `fetch_modules` resets the barrel info and the load context of these modules before it runs.
+  pub fetch_when_reached: FxHashSet<ModuleIdx>,
+  /// File paths that the watcher reported as deleted, normalized with `to_slash`. A create or
+  /// update event removes the path (`HmrStage::compute_hmr_update_for_file_changes`). A module
+  /// whose id is such a path, or such a path plus a `?query` or `#fragment`, counts as deleted
+  /// (`Self::is_deleted_module`): an HMR update does not fetch it again.
+  pub deleted_paths: FxHashSet<String>,
   /// Whether the last scan was a partial one that failed only in modules that the graph it leaves
   /// no longer reaches (`ModuleLoader::unreached`): in their tasks, or in the parse or link
   /// failures that the scan finds once it loaded every module. It failed all the same, but a
@@ -1068,10 +1079,17 @@ impl ScanStageCache {
     importers
   }
 
-  /// Of `resolved_ids`, the files to fetch again after a failed build: entries, or files something
-  /// still imports on `importers`, the freshest edge state. A broken file whose last import was
-  /// removed must not fail every later build; a fresh build of the same tree would succeed without
-  /// it.
+  /// Of `resolved_ids`, the files to fetch again in the next scan, and the modules to mark
+  /// `VisitState::Invalidate` so they are fetched again only when a later scan reaches them.
+  ///
+  /// The first list holds the files that an entry still reaches on `importers`, the freshest
+  /// edge state. The next scan fetches them again, so their errors keep surfacing until the
+  /// files are fixed. A deleted module (`Self::is_deleted_module`) is skipped.
+  ///
+  /// The second list holds the remaining non-deleted modules in the graph. A file that no entry
+  /// reaches must not fail every later update: a fresh build of the same tree would succeed
+  /// without it. Marking it `Invalidate` makes a later scan fetch it again if an import comes
+  /// back.
   ///
   /// # Panic
   /// - if the snapshot is unset
@@ -1079,21 +1097,188 @@ impl ScanStageCache {
     &self,
     importers: &IndexVec<ModuleIdx, Vec<ImporterRecord>>,
     resolved_ids: Vec<ResolvedId>,
-  ) -> Vec<ResolvedId> {
-    resolved_ids
-      .into_iter()
-      .filter(|resolved_id| {
-        if self.user_defined_entry.contains(&resolved_id.id) {
-          return true;
+  ) -> (Vec<ResolvedId>, Vec<ModuleIdx>) {
+    let reached = self.reached_from_entries(importers);
+    let mut keep = Vec::new();
+    let mut fetch_when_reached = Vec::new();
+    for resolved_id in resolved_ids {
+      if self.user_defined_entry.contains(&resolved_id.id) {
+        keep.push(resolved_id);
+        continue;
+      }
+      if self.is_deleted_module(&resolved_id.id) {
+        continue;
+      }
+      let Some(state) = self.module_id_to_idx.get(&resolved_id.id) else {
+        continue;
+      };
+      let idx = state.idx();
+      if reached.has_bit(idx) {
+        keep.push(resolved_id);
+      } else {
+        fetch_when_reached.push(idx);
+      }
+    }
+    (keep, fetch_when_reached)
+  }
+
+  /// Marks `modules` and every module that reaches them on `self.importers` as
+  /// `VisitState::Invalidate`, and records them in `self.fetch_when_reached`. A later scan that
+  /// resolves an import from a module outside the cone to a module inside it then fetches that
+  /// module again, and walks down to the broken module.
+  pub fn mark_fetch_when_reached(&mut self, modules: Vec<ModuleIdx>) {
+    let Some(snapshot) = self.snapshot() else {
+      return;
+    };
+    let is_deleted: FxHashSet<ModuleIdx> = snapshot
+      .module_table
+      .modules
+      .iter()
+      .filter_map(|m| m.as_normal())
+      .filter(|m| self.is_deleted_module(&m.id))
+      .map(|m| m.idx)
+      .collect();
+    let mut stack = Vec::new();
+    for idx in modules {
+      if !is_deleted.contains(&idx) && self.fetch_when_reached.insert(idx) {
+        stack.push(idx);
+      }
+    }
+    while let Some(idx) = stack.pop() {
+      if let Some(importers) = self.importers.get(idx) {
+        for importer in importers {
+          if !is_deleted.contains(&importer.importer_idx)
+            && self.fetch_when_reached.insert(importer.importer_idx)
+          {
+            stack.push(importer.importer_idx);
+          }
         }
-        let Some(state) = self.module_id_to_idx.get(&resolved_id.id) else {
-          return false;
-        };
-        let idx = state.idx();
-        self.get_snapshot().user_defined_entry_modules.contains(&idx)
-          || importers.get(idx).is_some_and(|records| !records.is_empty())
+      }
+    }
+    let Some(snapshot) = self.snapshot() else {
+      return;
+    };
+    let to_mark: Vec<_> = self
+      .fetch_when_reached
+      .iter()
+      .filter_map(|&idx| {
+        let module = snapshot.module_table.modules.get(idx)?.as_normal()?;
+        (!self.is_deleted_module(&module.id)).then(|| (module.id.clone(), idx))
       })
-      .collect()
+      .collect();
+    for (id, idx) in to_mark {
+      if let Some(state) = self.module_id_to_idx.get_mut(&id) {
+        *state = VisitState::Invalidate(idx);
+      }
+    }
+  }
+
+  /// Modules reachable from the user-defined entries and the runtime module along the reverse of
+  /// `importers`.
+  fn reached_from_entries(
+    &self,
+    importers: &IndexVec<ModuleIdx, Vec<ImporterRecord>>,
+  ) -> IndexBitSet<ModuleIdx> {
+    let snapshot = self.get_snapshot();
+    let len = snapshot.module_table.modules.len().max(importers.len());
+    let mut forward: IndexVec<ModuleIdx, Vec<ModuleIdx>> =
+      IndexVec::from_vec((0..len).map(|_| Vec::new()).collect());
+    for (importee_idx, records) in importers.iter_enumerated() {
+      for record in records {
+        if let Some(deps) = forward.get_mut(record.importer_idx) {
+          deps.push(importee_idx);
+        }
+      }
+    }
+    let mut reached = IndexBitSet::new(len);
+    let mut stack: Vec<ModuleIdx> = snapshot
+      .entry_points
+      .iter()
+      .filter(|entry| entry.kind.is_user_defined())
+      .map(|entry| entry.idx)
+      .chain(snapshot.user_defined_entry_modules.iter().copied())
+      .chain(
+        self
+          .user_defined_entry
+          .iter()
+          .filter_map(|id| self.module_id_to_idx.get(id).copied().map(VisitState::idx)),
+      )
+      .chain(std::iter::once(snapshot.runtime.id()))
+      .filter(|&idx| idx.index() < len)
+      .collect();
+    while let Some(idx) = stack.pop() {
+      if reached.has_bit(idx) {
+        continue;
+      }
+      reached.set_bit(idx);
+      for &dep in &forward[idx] {
+        if !reached.has_bit(dep) {
+          stack.push(dep);
+        }
+      }
+    }
+    reached
+  }
+
+  /// Whether `module_id` belongs to a file in `self.deleted_paths`: the file itself, a `?query`
+  /// or `#fragment` variant of it, or a lazy proxy of either. A configured entry (`input`) is
+  /// never skipped: the config still requires it, so the update must fetch it and report the
+  /// missing file until the file is restored.
+  pub fn is_deleted_module(&self, module_id: &ModuleId) -> bool {
+    !self.user_defined_entry.contains(module_id) && self.is_deleted_id(module_id)
+  }
+
+  /// The live importers of `deleted_idx`, walking up through importers that are deleted too. A
+  /// `?query` variant is often imported by the deleted file itself (`route.js` imports
+  /// `route.js?tsr-split=component`); walking one step would stop at `route.js`, which is not
+  /// fetched either, and miss the module that imported `route.js`.
+  pub fn add_live_importers_of_deleted(
+    &self,
+    deleted_idx: ModuleIdx,
+    visited_deleted: &mut FxHashSet<ModuleIdx>,
+    live_importers: &mut impl Extend<ModuleIdx>,
+  ) {
+    let Some(snapshot) = self.snapshot() else {
+      return;
+    };
+    let mut stack = vec![deleted_idx];
+    while let Some(idx) = stack.pop() {
+      if !visited_deleted.insert(idx) {
+        continue;
+      }
+      let Some(importers) = self.importers.get(idx) else {
+        continue;
+      };
+      for imp in importers {
+        let is_deleted = snapshot
+          .module_table
+          .modules
+          .get(imp.importer_idx)
+          .is_some_and(|m| self.is_deleted_module(m.id()));
+        if is_deleted {
+          stack.push(imp.importer_idx);
+        } else {
+          live_importers.extend(std::iter::once(imp.importer_idx));
+        }
+      }
+    }
+  }
+
+  fn is_deleted_id(&self, module_id: &ModuleId) -> bool {
+    if self.deleted_paths.is_empty() {
+      return false;
+    }
+    let id = module_id.as_arc_str().to_slash();
+    if self.deleted_paths.contains(id.as_ref()) {
+      return true;
+    }
+    // A path can contain `?` or `#` itself, so try every cut point.
+    for (idx, _) in id.match_indices(['?', '#']) {
+      if self.deleted_paths.contains(&id[..idx]) {
+        return true;
+      }
+    }
+    false
   }
 
   #[expect(clippy::too_many_lines, clippy::items_after_statements)]
@@ -1160,6 +1345,7 @@ impl ScanStageCache {
       cache.symbol_ref_db.set_has_module_preserve_jsx();
     }
     let rescanned_module_idxs = modules.iter().map(|(idx, _)| *idx).collect::<FxHashSet<_>>();
+    self.fetch_when_reached.retain(|idx| !rescanned_module_idxs.contains(idx));
     // A fast native relink inserts appended modules at the end of its cached tables, so they
     // must follow the cached modules contiguously.
     let cached_modules_len = cache.module_table.modules.len();
@@ -1490,16 +1676,45 @@ impl ScanStageCache {
     });
 
     for entry_point in scan_stage_output.entry_points {
-      if let Some(old_entry_point) = cache
-        .entry_points
-        .iter_mut()
-        .find(|old_entry| old_entry.kind == entry_point.kind && old_entry.idx == entry_point.idx)
-      {
-        old_entry_point.related_stmt_infos.extend(entry_point.related_stmt_infos);
+      let incoming_ref_ids = scan_stage_output.entry_point_to_reference_ids.remove(&entry_point);
+      // Dynamic entries of one module collapse into one row. Each `emitFile(type: 'chunk')` call
+      // is its own entry chunk, even when two calls emit the same module with different names or
+      // reference ids, as a full scan's `FxIndexSet` keeps them.
+      let existing = if entry_point.kind.is_dynamic_import() {
+        cache
+          .entry_points
+          .iter_mut()
+          .find(|old_entry| old_entry.kind == entry_point.kind && old_entry.idx == entry_point.idx)
       } else {
+        cache.entry_points.iter_mut().find(|old_entry| **old_entry == entry_point)
+      };
+      if let Some(old_entry_point) = existing {
+        old_entry_point.related_stmt_infos.extend(entry_point.related_stmt_infos);
+        if let Some(ref_ids) = incoming_ref_ids {
+          let cached_ids =
+            cache.entry_point_to_reference_ids.entry(old_entry_point.clone()).or_default();
+          for reference_id in ref_ids {
+            if !cached_ids.contains(&reference_id) {
+              cached_ids.push(reference_id);
+            }
+          }
+        }
+      } else {
+        if let Some(ref_ids) = incoming_ref_ids {
+          let cached_ids =
+            cache.entry_point_to_reference_ids.entry(entry_point.clone()).or_default();
+          for reference_id in ref_ids {
+            if !cached_ids.contains(&reference_id) {
+              cached_ids.push(reference_id);
+            }
+          }
+        }
         cache.entry_points.push(entry_point);
       }
     }
+    cache
+      .overrode_preserve_entry_signature_map
+      .extend(std::mem::take(&mut scan_stage_output.overrode_preserve_entry_signature_map));
 
     cache.dynamic_import_exports_usage_map =
       crate::stages::scan_stage::merge_dynamic_import_exports_usage(

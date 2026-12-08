@@ -8,5 +8,6 @@ pub mod external_interop_invariants;
 pub mod incremental_build_end_error;
 pub mod inline_common_chunks;
 pub mod partial_scan_load_cached_module;
+pub mod partial_scan_matches_full_build;
 pub mod path_external_common_dir;
 pub mod strict_execution_order_invariants;

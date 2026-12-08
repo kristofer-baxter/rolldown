@@ -301,7 +301,11 @@ impl LinkStage<'_> {
                           stmt_info
                             .referenced_symbols
                             .push(importee_linking_info.wrapper_ref.unwrap().into());
-                          stmt_info.referenced_symbols.push(importee.namespace_object_ref.into());
+                          let namespace = importee_linking_info
+                            .inlined_dynamic_namespace
+                            .as_ref()
+                            .map_or(importee.namespace_object_ref, |namespace| namespace.alias);
+                          stmt_info.referenced_symbols.push(namespace.into());
                         }
                       }
                     } else {

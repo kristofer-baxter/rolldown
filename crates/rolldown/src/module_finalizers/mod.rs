@@ -1467,6 +1467,12 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
         self.ctx.chunk_graph,
       );
 
+    // A literal getter without a live binding needs a known read in a partial namespace.
+    let inlined_export_names = (self.ctx.linking_info.module_namespace_included_reason
+      == crate::types::linking_metadata::INLINED_DYNAMIC_IMPORT_NAMESPACE_REASON)
+      .then(|| self.ctx.linking_info.dynamically_read_export_names(self.ctx.dynamic_import_usage))
+      .flatten();
+
     // Even if the module namespace is included, some exports may not be used due to `optimize_facade_dynamic_entry_chunks`
     // https://github.com/rolldown/rolldown/blob/d6d65f9080e427cd9feef56eb7a110fbcf6c1414/crates/rolldown/src/stages/generate_stage/chunk_optimizer.rs#L347-L354
     let runtime_semantics =
@@ -1491,7 +1497,8 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
           .ctx
           .constant_value_map
           .get(&self.ctx.symbol_db.canonical_ref_for(resolved_export.symbol_ref))
-          .is_some_and(|meta| !meta.commonjs_export);
+          .is_some_and(|meta| !meta.commonjs_export)
+          && inlined_export_names.is_none_or(|names| names.contains(export));
         if let Some(export_names) = simulated_facade_export_names {
           if !export_names.contains(export) {
             return None;

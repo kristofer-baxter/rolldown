@@ -5,12 +5,23 @@ use oxc_str::CompactStr;
 use rolldown_common::{
   EntryPointKind, ImportRecordIdx, ImportRecordMeta, IndexModules, MemberExprRefResolutionMap,
   ModuleIdx, ModuleNamespaceIncludedReason, ModuleType, NormalModule, OutputFormat, ResolvedExport,
-  RuntimeHelper, StmtInfoIdx, SymbolRef, SymbolRefDb, WrapKind,
+  RuntimeHelper, StmtInfoIdx, SymbolOrMemberExprRef, SymbolRef, SymbolRefDb, WrapKind,
   dynamic_import_usage::DynamicImportExportsUsage,
 };
 use rolldown_utils::IndexBitSet;
 use rolldown_utils::indexmap::{FxIndexMap, FxIndexSet};
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Kept local in `rolldown` while `rolldown_common` is pinned at `=1.3.1` in `developer-bundler`.
+pub const INLINED_DYNAMIC_IMPORT_NAMESPACE_REASON: ModuleNamespaceIncludedReason =
+  ModuleNamespaceIncludedReason::from_bits_retain(1 << 3);
+
+#[derive(Debug)]
+pub struct InlinedDynamicNamespace {
+  /// This link-time alias resolves to the ordinary namespace binding in the output.
+  pub alias: SymbolRef,
+  pub referenced_symbols: Vec<SymbolOrMemberExprRef>,
+}
 
 /// Module metadata about linking
 #[derive(Debug, Default)]
@@ -119,6 +130,7 @@ pub struct LinkingMetadata {
   /// from `module_namespace_included_reason` together with the module's `exports_kind` and
   /// `has_dynamic_exports`; only meaningful for passes that run after it.
   pub namespace_included: bool,
+  pub inlined_dynamic_namespace: Option<Box<InlinedDynamicNamespace>>,
   /// Tracks which statements in this module are included after tree-shaking.
   /// Each entry corresponds to a statement in the module's `stmt_infos`.
   pub stmt_info_included: IndexBitSet<StmtInfoIdx>,

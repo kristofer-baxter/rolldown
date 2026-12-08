@@ -5,15 +5,16 @@ use futures::future::join_all;
 use oxc::span::Span;
 use rolldown_common::SourceMapGenMsg;
 use rolldown_common::{
-  EntryPoint, FlatOptions, HybridIndexVec, Module, ModuleIdx, ModuleTable, PreserveEntrySignatures,
-  ResolvedId, RuntimeModuleBrief, ScanMode, SourcemapChainElement, StmtInfos, SymbolRefDb,
-  dynamic_import_usage::DynamicImportExportsUsage,
+  EntryPoint, FlatOptions, HybridIndexVec, Module, ModuleId, ModuleIdx, ModuleTable,
+  PreserveEntrySignatures, ResolvedId, RuntimeModuleBrief, ScanMode, SourcemapChainElement,
+  StmtInfos, SymbolRefDb, dynamic_import_usage::DynamicImportExportsUsage,
 };
 use rolldown_ecmascript::EcmaAst;
 use rolldown_error::{BuildDiagnostic, BuildResult};
 use rolldown_fs::FileSystem;
 use rolldown_plugin::SharedPluginDriver;
 use rustc_hash::{FxHashMap, FxHashSet};
+use sugar_path::SugarPath;
 
 use crate::{
   SharedOptions, SharedResolver,
@@ -348,15 +349,37 @@ impl<Fs: FileSystem + Clone + 'static> ScanStage<Fs> {
   async fn resolve_absolute_path(
     &self,
     ids: &[ArcStr],
-    cache: &ScanStageCache,
+    cache: &mut ScanStageCache,
   ) -> BuildResult<Vec<ResolvedId>> {
+    let mut deleted_modules = FxHashSet::default();
+    let mut importers_of_deleted = Vec::new();
+    let mut live_ids = Vec::with_capacity(ids.len());
+    for input_item in ids {
+      let module_id = ModuleId::new(input_item.as_str());
+      let idx = match cache.module_id_to_idx.get(&module_id) {
+        Some(state) => Some(state.idx()),
+        None => {
+          let path = std::path::Path::new(input_item.as_str()).to_slash();
+          cache.module_idx_by_abs_path.get(&*path).copied()
+        }
+      };
+      if let Some(idx) = idx
+        && let Some(snapshot) = cache.snapshot()
+        && let Some(Module::Normal(module)) = snapshot.module_table.modules.get(idx)
+        && cache.is_deleted_module(&module.id)
+      {
+        cache.add_live_importers_of_deleted(idx, &mut deleted_modules, &mut importers_of_deleted);
+        continue;
+      }
+      live_ids.push(input_item.clone());
+    }
     let resolver = &self.resolver;
     let plugin_driver = &self.plugin_driver;
     let options = &self.options;
-    let cached: Vec<Option<ResolvedId>> = ids
+    let cached: Vec<Option<ResolvedId>> = live_ids
       .iter()
       .map(|input_item| {
-        if ids.len() <= 8 {
+        if live_ids.len() <= 8 {
           return None;
         }
         let visit_state = cache.module_id_to_idx.get(input_item.as_str())?;
@@ -365,17 +388,18 @@ impl<Fs: FileSystem + Clone + 'static> ScanStage<Fs> {
       })
       .collect();
 
-    let resolved_ids = join_all(ids.iter().zip(cached).map(|(input_item, cached_id)| async move {
-      if let Some(resolved_id) = cached_id {
-        return Ok(resolved_id);
-      }
-      // The importer is useless, since all path is absolute path
+    let resolved_ids =
+      join_all(live_ids.iter().zip(cached).map(|(input_item, cached_id)| async move {
+        if let Some(resolved_id) = cached_id {
+          return Ok(resolved_id);
+        }
+        // The importer is useless, since all path is absolute path
 
-      load_entry_module(options, resolver, plugin_driver, input_item, None).await
-    }))
-    .await;
+        load_entry_module(options, resolver, plugin_driver, input_item, None).await
+      }))
+      .await;
 
-    let mut ret = Vec::with_capacity(ids.len());
+    let mut ret = Vec::with_capacity(live_ids.len() + importers_of_deleted.len());
 
     let mut errors = vec![];
 
@@ -386,6 +410,17 @@ impl<Fs: FileSystem + Clone + 'static> ScanStage<Fs> {
         }
         Err(e) => errors.push(e),
       }
+    }
+
+    if let Some(snapshot) = cache.snapshot() {
+      ret.extend(importers_of_deleted.into_iter().filter_map(|idx| {
+        snapshot
+          .module_table
+          .modules
+          .get(idx)?
+          .as_normal()
+          .map(|m| m.originative_resolved_id.clone())
+      }));
     }
 
     if !errors.is_empty() {

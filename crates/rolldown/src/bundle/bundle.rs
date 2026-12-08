@@ -425,8 +425,10 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
         &mut scan_stage_output.module_table,
       );
     }
-    self.cache.pending_build_rescans =
+    let (pending_build_rescans, unreached) =
       self.cache.still_needed(&self.cache.importers, fetched_resolved_ids);
+    self.cache.pending_build_rescans = pending_build_rescans;
+    self.cache.mark_fetch_when_reached(unreached);
   }
 
   #[inline]

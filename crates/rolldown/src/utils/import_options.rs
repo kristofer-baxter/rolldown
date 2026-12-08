@@ -13,6 +13,8 @@ pub const HAS_JSON_TYPE_IMPORT_OPTIONS: ImportRecordMeta =
   ImportRecordMeta::from_bits_retain(1 << 12);
 pub const HAS_TEXT_TYPE_IMPORT_OPTIONS: ImportRecordMeta =
   ImportRecordMeta::from_bits_retain(1 << 13);
+pub const DYNAMIC_IMPORT_NAMESPACE_UNCERTAIN: ImportRecordMeta =
+  ImportRecordMeta::from_bits_retain(1 << 14);
 
 pub fn is_json_import_attribute(attr: &ImportAttributes) -> bool {
   attr.get("type") == Some("json")

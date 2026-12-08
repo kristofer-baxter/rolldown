@@ -206,6 +206,16 @@ impl<'me, 'ast: 'me> VisitJs<'ast> for AstScanner<'me, 'ast> {
       }
     }
 
+    if !self.result.dynamic_import_rec_exports_usage.is_empty()
+      && self.result.symbol_ref_db.scoping().root_scope_flags().contains_direct_eval()
+    {
+      for &rec_idx in self.result.dynamic_import_rec_exports_usage.keys() {
+        self.result.import_records[rec_idx]
+          .meta
+          .insert(crate::utils::import_options::DYNAMIC_IMPORT_NAMESPACE_UNCERTAIN);
+      }
+    }
+
     // Check if dynamic import record is a pure dynamic import
     for (rec_idx, usage) in &self.result.dynamic_import_rec_exports_usage {
       if matches!(usage, DynamicImportExportsUsage::Partial(set) if set.is_empty()) {
@@ -518,16 +528,15 @@ impl<'me, 'ast: 'me> VisitJs<'ast> for AstScanner<'me, 'ast> {
     ) && (self.is_root_scope()
       || self.immutable_ctx.options.keep_names
         && it.is_anonymous_function_definition()
-        && match self.visit_path.as_slice() {
-          [.., AstKind::AssignmentPattern(pattern)] => pattern.left.is_binding_identifier(),
-          [.., AstKind::AssignmentTargetWithDefault(target)] => {
-            matches!(target.binding, ast::AssignmentTarget::AssignmentTargetIdentifier(_))
-          }
-          [.., AstKind::AssignmentTargetPropertyIdentifier(_)] => true,
-          [.., AstKind::FormalParameter(param)] => param.pattern.is_binding_identifier(),
-          [.., AstKind::VariableDeclarator(decl)] => decl.id.is_binding_identifier(),
-          _ => false,
-        })
+        && matches!(
+          self.visit_path.as_slice(),
+          [.., parent, AstKind::VariableDeclaration(var_decl), AstKind::VariableDeclarator(decl)]
+            if decl.id.is_binding_identifier()
+              && !matches!(parent, AstKind::ForStatement(for_stmt) if matches!(
+                &for_stmt.init,
+                Some(ast::ForStatementInit::VariableDeclaration(init)) if init.span == var_decl.span
+              ))
+        ))
     {
       self.current_stmt_info.meta.insert(StmtInfoMeta::KeepNamesType);
     }
