@@ -1253,9 +1253,7 @@ impl LinkStage<'_> {
                   if let Some(cjs_idx) = cjs_module_idx
                     && !matches!(member_expr_ref.write_target, Some(MemberExprWriteKind::Delete))
                     && match &maybe_namespace_symbol.namespace_alias {
-                      Some(alias) => {
-                        !is_default && default_is_exports(alias.namespace_ref, cjs_idx)
-                      }
+                      Some(alias) => default_is_exports(alias.namespace_ref, cjs_idx),
                       None => {
                         !is_default
                           || (import_namespace.is_some()
@@ -1285,7 +1283,15 @@ impl LinkStage<'_> {
                         })
                       {
                         let is_next_default = next_prop.name == "default";
-                        if is_next_default && maybe_namespace_symbol.namespace_alias.is_none() {
+                        if maybe_namespace_symbol.namespace_alias.is_some() {
+                          // import cjs from './cjs'; cjs.default.x — `cjs` is `module.exports`
+                          // (or `exports.default` under Babel interop), not the namespace object.
+                          // `exports.default = exports` can still alias top-level `x`, so a write
+                          // keeps `x` from being inlined as a constant.
+                          if member_expr_ref.is_write {
+                            written_cjs_exports.push(property.symbol_ref);
+                          }
+                        } else if is_next_default {
                           // import * as ns; ns.default.default — can't optimize.
                           //
                           // __toESM sets import_ns.default = module.exports and __copyProps
@@ -1318,7 +1324,10 @@ impl LinkStage<'_> {
                     } else {
                       target_commonjs_exported_symbol = Some((m.symbol_ref, is_default));
                     }
-                    depended_refs.push(m.symbol_ref);
+                    if !default_is_module_exports || maybe_namespace_symbol.namespace_alias.is_none()
+                    {
+                      depended_refs.push(m.symbol_ref);
+                    }
                     // If this member expression is a write (e.g. `cjs.c = 'abcd'`), the
                     // CJS exported symbol should not be inlined as a constant since its
                     // value may change at runtime.

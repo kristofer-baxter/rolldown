@@ -37,6 +37,8 @@ pub struct ChunkGraph {
   ///
   /// Use [`ChunkGraph::emitted_chunk_reference_ids_by_file`] to group the IDs by output chunk.
   pub chunk_idx_to_reference_ids: FxHashMap<ChunkIdx, Vec<ArcStr>>,
+  /// Chunks that expose a module namespace for a rewritten dynamic import. The exporting chunk
+  /// can be the implementation chunk or a retained dynamic facade that re-exports the namespace.
   pub common_chunk_exported_facade_chunk_namespace: FxHashMap<ChunkIdx, FxHashSet<ModuleIdx>>,
   /// Modules from emitted chunks with AllowExtension that were merged into common chunks.
   /// Their export names should be preserved (not minified).
@@ -138,6 +140,18 @@ impl ChunkGraph {
   /// there is no residual case that would need a separate removed-module set.
   pub fn module_is_in_live_chunk(&self, module_idx: ModuleIdx) -> bool {
     self.module_to_chunk[module_idx].is_some_and(|chunk_idx| self.chunk_is_live(chunk_idx))
+  }
+
+  /// Whether the entry facade loads the implementation and re-exports its namespace.
+  /// The facade also runs entry initialization, so importers only read the namespace.
+  pub fn entry_facade_forwards_namespace(&self, chunk_idx: ChunkIdx, module: ModuleIdx) -> bool {
+    self.chunk_is_live(chunk_idx)
+      && self.chunk_table[chunk_idx].entry_module_idx() == Some(module)
+      && self.module_to_chunk[module] != Some(chunk_idx)
+      && self
+        .common_chunk_exported_facade_chunk_namespace
+        .get(&chunk_idx)
+        .is_some_and(|modules| modules.contains(&module))
   }
 
   /// Render order: user-defined entries, then emitted entries, each by index and only when

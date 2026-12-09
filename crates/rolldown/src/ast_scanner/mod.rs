@@ -170,6 +170,7 @@ pub struct AstScanner<'me, 'ast> {
   /// so each import record doesn't allocate a fresh `String` just to hand a `&str` to oxc.
   namespace_name_buf: String,
   dynamic_import_usage_info: DynamicImportUsageInfo,
+  dynamic_import_rest_bindings: FxHashSet<SymbolId>,
   /// Node IDs of top-level `this` expressions.
   top_level_this_expr_set: FxHashSet<NodeId>,
   /// A flag to resolve `this` appear with propertyKey in class
@@ -295,6 +296,7 @@ impl<'me, 'ast: 'me> AstScanner<'me, 'ast> {
       scope_stack: vec![],
       namespace_name_buf: String::new(),
       dynamic_import_usage_info: DynamicImportUsageInfo::default(),
+      dynamic_import_rest_bindings: FxHashSet::default(),
       top_level_this_expr_set: FxHashSet::default(),
       is_nested_this_inside_class: false,
       last_nested_this_stmt_idx: None,

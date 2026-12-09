@@ -3149,7 +3149,10 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
             };
             if let Some(cjs_idx) = cjs_module_idx
               && match maybe_ns_alias {
-                Some(alias) => !is_default && default_is_exports(alias.namespace_ref, cjs_idx),
+                Some(alias) => {
+                  (!is_default || member_expr_ref.is_write)
+                    && default_is_exports(alias.namespace_ref, cjs_idx)
+                }
                 None => {
                   !is_default
                     || (import_namespace.is_some() && default_is_exports(maybe_namespace, cjs_idx))

@@ -277,12 +277,14 @@ impl Generator for EcmaGenerator {
     let post_banner = match ctx.options.post_banner.as_ref() {
       Some(hook) => hook.call(Arc::clone(&rendered_chunk)).await?,
       None => None,
-    };
+    }
+    .filter(|banner| !banner.is_empty());
 
     let post_footer = match ctx.options.post_footer.as_ref() {
       Some(hook) => hook.call(Arc::clone(&rendered_chunk)).await?,
       None => None,
-    };
+    }
+    .filter(|footer| !footer.is_empty());
 
     anyhow::ensure!(
       !ctx.chunk_graph.native_commonjs_definitions.contains_key(&ctx.chunk_idx)
