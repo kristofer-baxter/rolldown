@@ -1794,6 +1794,8 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
           module.stable_id.to_string()
         );
         meta.set_wrap_kind(WrapKind::Cjs);
+        meta.preserved_cjs_default_ref =
+          crate::stages::link_stage::preserved_cjs_default_ref(module, &self.options);
         meta.wrapper_ref =
           Some((idx, oxc::semantic::SymbolId::from_usize(scanned_db.classic_data.len())).into());
         meta.wrapper_stmt_info = Some(StmtInfoIdx::from_usize(snapshot.stmt_infos[idx].len()));
@@ -2822,6 +2824,7 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
     let mut new_stmt_infos = snapshot.stmt_infos[idx].clone();
     if let Some(wrapper) = wrapper {
       let stmt_info = crate::stages::link_stage::cjs_wrapper_stmt_info(
+        new_n,
         wrapper,
         &cached.link_output.runtime,
         &self.options,
@@ -3933,6 +3936,9 @@ pub(super) fn apply_native_renames(
     }
   }
   let meta = &mut link_output.metas[idx];
+  if let Some(default_ref) = &mut meta.preserved_cjs_default_ref {
+    *default_ref = rename(*default_ref);
+  }
   for export in meta.resolved_exports.values_mut() {
     export.symbol_ref = rename(export.symbol_ref);
   }

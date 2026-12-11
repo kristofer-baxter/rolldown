@@ -21,8 +21,8 @@ use rolldown_common::{
 use rolldown_ecmascript::EcmaAst;
 use rolldown_ecmascript_utils::{
   BindingIdentifierFactoryExt as _, CallExpressionExt, CallExpressionFactoryExt as _,
-  ClassElementFactoryExt as _, ExpressionExt, ExpressionFactoryExt as _,
-  IdentifierNameFactoryExt as _, StatementExt, StatementFactoryExt as _, parse_injected_expression,
+  ExpressionExt, ExpressionFactoryExt as _, IdentifierNameFactoryExt as _, StatementExt,
+  StatementFactoryExt as _, parse_injected_expression,
 };
 use rolldown_error::EmptyImportMetaKind;
 
@@ -238,7 +238,9 @@ pub struct ScopeHoistingFinalizer<'me, 'ast: 'me> {
   /// module binding. A `var` that redeclares a parameter is bound to the innermost one of that name.
   pub catch_params: Vec<(&'me str, bool)>,
   pub cur_stmt_index: usize,
-  pub keep_name_statement_to_insert: Vec<(usize, CompactStr, CompactStr)>,
+  /// `(insert position, original name, new name, only_default)`. See
+  /// `class_body_has_unknown_static_key` for `only_default`.
+  pub keep_name_statement_to_insert: Vec<(usize, CompactStr, CompactStr, bool)>,
   pub top_level_function_names: allocator::Vec<'ast, ast::Statement<'ast>>,
   pub needs_hosted_top_level_binding: bool,
   pub module_namespace_included: bool,
@@ -3186,6 +3188,11 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
 
                 // Check if we need to add __name() helper for anonymous function/class expressions or arrow functions
                 if self.ctx.options.keep_names {
+                  let only_default = matches!(
+                    init_expr.without_parentheses(),
+                    ast::Expression::ClassExpression(class_expression)
+                      if Self::class_body_has_unknown_static_key(&class_expression.body)
+                  );
                   let inner_expr = init_expr.without_parentheses_mut();
                   let needs_inline_name = match inner_expr {
                     ast::Expression::FunctionExpression(func) if func.id.is_none() => true,
@@ -3218,12 +3225,12 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
                     let name_ref = self.canonical_ref_for_runtime("__name");
                     let (finalized_callee, _) =
                       self.finalized_expr_for_symbol_ref(name_ref, false, false);
-                    init_expr = Expression::new_keep_name_call(
+                    init_expr = self.new_keep_name_call(
                       "default",
                       init_expr,
                       finalized_callee,
                       true, // pure annotation for tree-shaking
-                      self,
+                      only_default,
                     );
                   }
                 }
@@ -3284,6 +3291,7 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
                       insert_position,
                       CompactStr::new("default"),
                       CompactStr::new(canonical_name_for_default_export_ref),
+                      false,
                     ));
                   }
                 }
@@ -3331,12 +3339,13 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
                   let (finalized_callee, _) =
                     self.finalized_expr_for_symbol_ref(name_ref, false, false);
                   class.r#type = ast::ClassType::ClassExpression;
-                  let init_expr = Expression::new_keep_name_call(
+                  let only_default = Self::class_body_has_unknown_static_key(&class.body);
+                  let init_expr = self.new_keep_name_call(
                     "default",
                     Expression::ClassExpression(class),
                     finalized_callee,
                     true,
-                    self,
+                    only_default,
                   );
                   top_stmt =
                     Statement::new_var_decl(canonical_name_for_default_export_ref, init_expr, self);
@@ -3526,12 +3535,23 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
       return None;
     }
     let original_name = self.keep_name_for_class(id, class_body)?;
+    let only_default = Self::class_body_has_unknown_static_key(class_body);
     let name_ref = self.canonical_ref_for_runtime("__name");
     let (finalized_callee, _) = self.finalized_expr_for_symbol_ref(name_ref, false, false);
     if !self.ctx.options.transform_options.target.has_feature(ESFeature::ES2022ClassStaticBlock) {
-      return Some(ClassElement::new_static_block_keep_name(
-        &original_name,
-        finalized_callee,
+      return Some(ClassElement::new_static_block(
+        SPAN,
+        [Statement::new_expression_statement(
+          SPAN,
+          self.new_keep_name_call(
+            &original_name,
+            Expression::new_this_expression(SPAN, self),
+            finalized_callee,
+            false,
+            only_default,
+          ),
+          self,
+        )],
         self,
       ));
     }
@@ -3544,12 +3564,12 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
       [],
       ast::PropertyKey::new_private_identifier(SPAN, ast::Str::from_str_in(&key, self), self),
       None,
-      Some(Expression::new_keep_name_call(
+      Some(self.new_keep_name_call(
         &original_name,
         Expression::new_this_expression(SPAN, self),
         finalized_callee,
         false,
-        self,
+        only_default,
       )),
       false,
       true, // static
@@ -3561,6 +3581,44 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
       None,
       self,
     ))
+  }
+
+  /// `<callee>(<original_name as target>, "<original_name>")`, optionally `@__PURE__`. With
+  /// `only_default`, `<callee>(<target>, "<original_name>", 1)`: the `__name` helper then keeps a
+  /// static `name` member of the class.
+  fn new_keep_name_call(
+    &self,
+    original_name: &str,
+    target: Expression<'ast>,
+    callee: Expression<'ast>,
+    pure: bool,
+    only_default: bool,
+  ) -> Expression<'ast> {
+    Expression::new_call_expression_with_pure(
+      SPAN,
+      callee,
+      None,
+      {
+        let mut items = oxc::allocator::Vec::with_capacity_in(3, self);
+        items.push(target.into());
+        items.push(
+          Expression::new_string_literal(
+            SPAN,
+            oxc::ast::ast::Str::from_str_in(original_name, self),
+            None,
+            self,
+          )
+          .into(),
+        );
+        if only_default {
+          items.push(ast::Argument::new_numeric_literal(SPAN, 1.0, None, NumberBase::Decimal, self));
+        }
+        items
+      },
+      false,
+      pure,
+      self,
+    )
   }
 
   /// A private name that `body` neither declares nor references, nested classes included,
@@ -3596,26 +3654,35 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
     let Some(original_name) = self.keep_name_for_class(id, &class_expression.body) else {
       return;
     };
+    let only_default = Self::class_body_has_unknown_static_key(&class_expression.body);
     let name_ref = self.canonical_ref_for_runtime("__name");
     let (finalized_callee, _) = self.finalized_expr_for_symbol_ref(name_ref, false, false);
     expr.replace_with(|class_expr| {
-      Expression::new_keep_name_call(&original_name, class_expr, finalized_callee, true, self)
+      self.new_keep_name_call(&original_name, class_expr, finalized_callee, true, only_default)
     });
   }
 
   /// Check if a class body has a static `name` property, method, or accessor.
   fn class_body_has_static_name(body: &ast::ClassBody<'ast>) -> bool {
-    body.body.iter().any(|element| match element {
-      ClassElement::MethodDefinition(method) => {
-        method.r#static && method.key.static_name().is_some_and(|name| name == "name")
-      }
-      ClassElement::PropertyDefinition(prop) => {
-        prop.r#static && prop.key.static_name().is_some_and(|name| name == "name")
-      }
-      ClassElement::AccessorProperty(accessor) => {
-        accessor.r#static && accessor.key.static_name().is_some_and(|name| name == "name")
-      }
-      _ => false,
+    Self::static_keys(body).any(|key| key.static_name().is_some_and(|name| name == "name"))
+  }
+
+  /// Whether a class body has a static member whose computed key has no known name, such as
+  /// `static [key]() {}`. The key can be `name` at runtime, so the class gets
+  /// `__name(<class>, "<name>", 1)`: the helper then keeps a `name` member that the class
+  /// defines. See `__name` in `runtime/runtime-base.js`.
+  fn class_body_has_unknown_static_key(body: &ast::ClassBody<'ast>) -> bool {
+    Self::static_keys(body).any(|key| !key.is_private_identifier() && key.static_name().is_none())
+  }
+
+  fn static_keys<'b>(
+    body: &'b ast::ClassBody<'ast>,
+  ) -> impl Iterator<Item = &'b ast::PropertyKey<'ast>> {
+    body.body.iter().filter_map(|element| match element {
+      ClassElement::MethodDefinition(method) if method.r#static => Some(&method.key),
+      ClassElement::PropertyDefinition(prop) if prop.r#static => Some(&prop.key),
+      ClassElement::AccessorProperty(accessor) if accessor.r#static => Some(&accessor.key),
+      _ => None,
     })
   }
 
@@ -3627,13 +3694,15 @@ impl<'me, 'ast> ScopeHoistingFinalizer<'me, 'ast> {
     hoist_functions: bool,
   ) -> allocator::Vec<'ast, ast::Statement<'ast>> {
     let mut hoisted = allocator::Vec::new_in(self);
-    for (stmt_index, original_name, new_name) in self.keep_name_statement_to_insert.iter().rev() {
+    for (stmt_index, original_name, new_name, only_default) in
+      self.keep_name_statement_to_insert.iter().rev()
+    {
       let name_ref = self.canonical_ref_for_runtime("__name");
       let (finalized_callee, _) = self.finalized_expr_for_symbol_ref(name_ref, false, false);
       let target = Expression::new_id_ref_expr(SPAN, new_name, self);
       let statement = ast::Statement::new_expression_statement(
         SPAN,
-        Expression::new_keep_name_call(original_name, target, finalized_callee, false, self),
+        self.new_keep_name_call(original_name, target, finalized_callee, false, *only_default),
         self,
       );
       // HMR registration and dependency preambles can shift the recorded insertion index.

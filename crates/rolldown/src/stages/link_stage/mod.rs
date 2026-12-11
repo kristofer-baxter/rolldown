@@ -66,7 +66,9 @@ pub use tree_shaking::{
   SymbolIncludeReason, compute_body_demand_keys, include_runtime_symbol, include_symbol,
 };
 mod wrapping;
-pub use wrapping::{cjs_wrapper_name, cjs_wrapper_stmt_info, dynamic_exports};
+pub use wrapping::{
+  cjs_wrapper_name, cjs_wrapper_stmt_info, dynamic_exports, preserved_cjs_default_ref,
+};
 
 /// Information about safely merged CJS namespaces for a module
 #[derive(Debug, Default, Clone)]

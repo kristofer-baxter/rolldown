@@ -205,14 +205,34 @@ pub fn cjs_wrapper_name(module: &NormalModule) -> String {
   format!("require_{}", module.repr_name)
 }
 
+/// The `default_export_ref` symbol synthesized by a CommonJS module's wrapper statement in ESM
+/// `preserveModules` mode.
+pub fn preserved_cjs_default_ref(
+  module: &NormalModule,
+  options: &NormalizedBundlerOptions,
+) -> Option<SymbolRef> {
+  // Strict execution order can move the wrapper into a different chunk from its default
+  // export. Lazy exports already declare their own default in `generate_lazy_export`.
+  (options.preserve_modules
+    && options.format.is_esm()
+    && !options.is_strict_execution_order_enabled()
+    && !module.meta.has_lazy_export())
+  .then_some(module.default_export_ref)
+}
+
 /// The statement that declares a CommonJS module's `require_*` wrapper, `wrapper_ref`.
 pub fn cjs_wrapper_stmt_info(
+  module: &NormalModule,
   wrapper_ref: SymbolRef,
   runtime: &RuntimeModuleBrief,
   options: &NormalizedBundlerOptions,
 ) -> StmtInfo {
+  let mut declared_symbols = smallvec![TaggedSymbolRef::normal(wrapper_ref)];
+  if let Some(default_ref) = preserved_cjs_default_ref(module, options) {
+    declared_symbols.push(TaggedSymbolRef::normal(default_ref));
+  }
   StmtInfo {
-    declared_symbols: smallvec![TaggedSymbolRef::normal(wrapper_ref)],
+    declared_symbols,
     referenced_symbols: vec![if options.profiler_names {
       runtime.resolve_symbol("__commonJS").into()
     } else {
@@ -247,7 +267,8 @@ fn create_wrapper(
     WrapKind::Cjs => {
       let wrapper_ref =
         symbols.create_facade_root_symbol_ref(module.idx, &cjs_wrapper_name(module));
-      let stmt_info = cjs_wrapper_stmt_info(wrapper_ref, runtime, options);
+      linking_info.preserved_cjs_default_ref = preserved_cjs_default_ref(module, options);
+      let stmt_info = cjs_wrapper_stmt_info(module, wrapper_ref, runtime, options);
       linking_info.wrapper_stmt_info = Some(stmt_infos.add_stmt_info(stmt_info));
       linking_info.wrapper_ref = Some(wrapper_ref);
     }

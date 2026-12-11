@@ -26,6 +26,8 @@ pub struct PreProcessor<'ast, 'a> {
   /// was lowered to a regular import. Read after `visit_program` to emit the
   /// `UNSUPPORTED_FEATURE` warning.
   defer_spans: Vec<Span>,
+  /// Sorted `span.end` positions of `@vite-ignore` comments in the program.
+  vite_ignore_positions: Vec<u32>,
 }
 
 impl<'ast, 'a> PreProcessor<'ast, 'a> {
@@ -43,7 +45,14 @@ impl<'ast, 'a> PreProcessor<'ast, 'a> {
       }),
       lower_import_defer: false,
       defer_spans: vec![],
+      vite_ignore_positions: vec![],
     }
+  }
+
+  /// Whether a `@vite-ignore` comment appears inside `span`.
+  fn has_vite_ignore_comment(&self, span: Span) -> bool {
+    let start = self.vite_ignore_positions.partition_point(|&end| end <= span.start);
+    self.vite_ignore_positions.get(start).is_some_and(|&end| end <= span.end)
   }
 
   pub fn with_lower_import_defer(mut self, lower_import_defer: bool) -> Self {
@@ -201,6 +210,8 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
   }
 
   fn visit_program(&mut self, program: &mut ast::Program<'ast>) {
+    self.vite_ignore_positions =
+      program.comments.iter().filter(|c| c.is_vite()).map(|c| c.attached_to).collect();
     let original_body = program.body.take_in(self);
     program.body.reserve_exact(original_body.len());
     self.top_level_stmt_temp_storage = Vec::with_capacity(
@@ -327,20 +338,37 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
     }
     // transpose `import(test ? 'a' : 'b')` into `test ? import('a') : import('b')`
     else if matches!(it, ast::Expression::ImportExpression(expr)
-      if expr.phase.is_none() && expr.options.is_none()
-        && matches!(expr.source, ast::Expression::ConditionalExpression(_)))
+      if expr.options.is_none()
+        && matches!(expr.source, ast::Expression::ConditionalExpression(_))
+        && !self.has_vite_ignore_comment(expr.span))
     {
       it.replace_with(|old| {
         let ast::Expression::ImportExpression(import_expr) = old else { unreachable!() };
-        let ast::Expression::ConditionalExpression(cond_expr) = import_expr.unbox().source else {
+        let import_expr = import_expr.unbox();
+        let phase = import_expr.phase;
+        let ast::Expression::ConditionalExpression(cond_expr) = import_expr.source else {
           unreachable!()
         };
         let cond_expr = cond_expr.unbox();
+        let consequent_span = cond_expr.consequent.span();
+        let alternate_span = cond_expr.alternate.span();
         ast::Expression::new_conditional_expression(
           SPAN,
           cond_expr.test,
-          ast::Expression::new_import_expression(SPAN, cond_expr.consequent, None, None, self),
-          ast::Expression::new_import_expression(SPAN, cond_expr.alternate, None, None, self),
+          ast::Expression::new_import_expression(
+            consequent_span,
+            cond_expr.consequent,
+            None,
+            phase,
+            self,
+          ),
+          ast::Expression::new_import_expression(
+            alternate_span,
+            cond_expr.alternate,
+            None,
+            phase,
+            self,
+          ),
           self,
         )
       });
