@@ -358,7 +358,8 @@ impl<'me, 'ast: 'me> AstScanner<'me, 'ast> {
     self.visit_program(program);
     let mut exports_kind = ExportsKind::None;
 
-    if let Some(esm_export_keyword) = self.esm_export_keyword {
+    // A top-level `await` is never valid in CommonJS, so it makes the module ESM like `export`.
+    if let Some(esm_export_keyword) = self.esm_export_keyword.or(self.result.tla_keyword_span) {
       exports_kind = ExportsKind::Esm;
       if let Some(start) = self.cjs_module_ident {
         self.result.warnings.push(
@@ -1194,15 +1195,6 @@ impl<'me, 'ast: 'me> AstScanner<'me, 'ast> {
       ast::ModuleDeclaration::ExportDefaultDeclaration(decl) => {
         self.set_esm_export_keyword(Span::new(decl.span.start, decl.span.start + 6));
         self.scan_export_default_decl(decl);
-        match &decl.declaration {
-          ast::ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-            self.visit_class_decl(class);
-          }
-          ast::ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
-            self.visit_function_decl(func, ScopeFlags::Function);
-          }
-          _ => {}
-        }
       }
       _ => {}
     }
