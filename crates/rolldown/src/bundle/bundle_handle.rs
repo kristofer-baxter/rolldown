@@ -1,7 +1,7 @@
 use std::{
   panic::AssertUnwindSafe,
   sync::{
-    Arc,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
   },
 };
@@ -50,6 +50,8 @@ pub struct BundleHandle {
   pub(crate) options: SharedNormalizedBundlerOptions,
   pub(crate) plugin_driver: SharedPluginDriver,
   pub(crate) closed: Arc<AtomicBool>,
+  /// Whether the next build of the bundler started. See [`Self::clear_for_next_build`].
+  pub(crate) superseded: Arc<Mutex<bool>>,
 }
 
 impl BundleHandle {
@@ -74,7 +76,8 @@ impl BundleHandle {
 
   /// Close this bundle handle, calling the `closeBundle` plugin hook.
   ///
-  /// A panicking hook becomes an error, and resources are cleared on every outcome.
+  /// A panicking hook becomes an error, and resources are cleared on every outcome. The driver is
+  /// not cleared when the next build started meanwhile: see [`Self::clear_for_next_build`].
   pub async fn close(&self) -> anyhow::Result<()> {
     if self.closed.swap(true, Ordering::SeqCst) {
       return Ok(());
@@ -90,8 +93,22 @@ impl BundleHandle {
         Err(anyhow::anyhow!("closeBundle hook panicked: {message}"))
       }
     };
-    self.plugin_driver.clear();
+    // Held while clearing, so the next build cannot start between the check and the clear.
+    let superseded = self.superseded.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*superseded {
+      self.plugin_driver.clear();
+    }
+    drop(superseded);
     result
+  }
+
+  /// Clear the driver before the next build of the bundler starts. The driver shares the file
+  /// emitter and the module infos with the next build, so a close of this build that ends later,
+  /// such as one that Vite starts in `BUNDLE_END` and does not await, must not clear them again.
+  pub fn clear_for_next_build(&self) {
+    let mut superseded = self.superseded.lock().unwrap_or_else(PoisonError::into_inner);
+    *superseded = true;
+    self.plugin_driver.clear();
   }
 }
 
@@ -169,6 +186,23 @@ mod tests {
       self.calls.fetch_add(1, Ordering::SeqCst);
       panic!("native close panic");
     }
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  async fn close_after_the_next_build_started_does_not_clear_the_driver() {
+    let mut factory = BundleFactory::new(BundleFactoryOptions {
+      disable_tracing_setup: true,
+      ..Default::default()
+    })
+    .expect("create bundle factory");
+    let bundle = factory.create_bundle(BundleMode::FullBuild, None).expect("create bundle");
+    let handle = bundle.context();
+
+    handle.clear_for_next_build();
+    // Stands for the state that the driver shares with the next build.
+    handle.watch_files().insert("next-build.js".into());
+    handle.close().await.expect("close");
+    assert!(handle.watch_files().contains("next-build.js"), "the close must not clear it");
   }
 
   #[tokio::test(flavor = "multi_thread")]

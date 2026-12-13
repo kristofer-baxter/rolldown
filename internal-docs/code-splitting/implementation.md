@@ -228,7 +228,7 @@ The predicted graph can start with a cycle. Under `strictExecutionOrder` the gra
 
 The test oracle rebuilds the graph from the bits of the atoms and uses Kahn's algorithm, so it shares no code with the two searches in the module. One test checks every pair of moves on all small graphs with two entries, including the rollback of a rejected move. One test runs long move sequences that cover node edges with several atom edges behind them, empty nodes, bitsets wider than one word, and the wraparound of the search mark. `ROLLDOWN_CYCLE_FUZZ_CASES=250000 cargo test -p rolldown --lib random_moves_match_a_full_cycle_check` runs the random test on more graphs.
 
-When `experimentalInlineCommonChunks` is enabled, module groups below its size threshold that pass its module-level checks keep their common placement instead of being reduced or merged into a single entry. The final inline selector still validates the completed graph. This lets a shared module be copied into its main and lazy consumers instead of forcing an entry-trigger facade; see `../inline-common-chunks/design.md#keeping-shared-code-available-for-inlining`.
+When `experimentalInlineCommonChunks` is enabled, see `../inline-common-chunks/design.md#keeping-shared-code-available-for-inlining` for when this pass keeps a small shared group out of an entry.
 
 Runtime may participate in this bit reduction, but only as placement metadata. It is extracted into a standalone runtime chunk before manual and normal chunk materialization, so this pass does not assign runtime code to user chunks and does not need runtime-specific cycle handling.
 

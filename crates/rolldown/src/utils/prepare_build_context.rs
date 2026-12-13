@@ -221,7 +221,10 @@ fn verify_inline_common_chunks_options(
     "`output.strictExecutionOrder` not to be `false` (when omitted, it is turned on)",
   );
   require(
-    matches!(raw_options.preserve_entry_signatures, Some(PreserveEntrySignatures::False)),
+    matches!(
+      raw_options.preserve_entry_signatures,
+      Some(PreserveEntrySignatures::False | PreserveEntrySignatures::ExportsOnly)
+    ),
     "`preserveEntrySignatures` to be explicitly set to `false`",
   );
   require(raw_options.preserve_modules != Some(true), "`output.preserveModules` to be off");
